@@ -982,6 +982,7 @@ class radial_profile_analysis():
         lv_mean_split = []
         lv_line = []
         high_coeff_area_split = []
+        lv_line_sub = []
 
         for lv in range(self.num_comp):
             if self.NMF_profile_type == 'zernike':
@@ -1014,6 +1015,7 @@ class radial_profile_analysis():
             print("threshold coefficient value for loading vector %d = %f"%(lv+1, thresh))
 
             k=0
+            sub_lv_line = []
             for i in range(len(self.subfolders)):
                 if self.NMF_profile_type == 'zernike':
                     lv_sub = np.zeros(self.zernike_length)
@@ -1143,7 +1145,9 @@ class radial_profile_analysis():
                 thresh_coeff_lv.append(thresh_coeff)
                 high_coeff_area_lv.append(high_coeff_area)
                 lv_mean_lv.append(lv_mean)
-                
+                sub_lv_line.append(lv_sub)
+
+            lv_line_sub.append(sub_lv_line)
             coeff_split.append(coeff_lv)
             thresh_coeff_split.append(thresh_coeff_lv)
             high_coeff_area_split.append(high_coeff_area_lv)
@@ -1186,11 +1190,12 @@ class radial_profile_analysis():
             plt.close(fig_tot)
         else:
             plt.show()
-            
+    
         self.coeff_split = coeff_split
         self.thresh_coeff_split = thresh_coeff_split
         self.high_coeff_area_split = high_coeff_area_split
         self.lv_mean_split = lv_mean_split
+        self.lv_line_sub = lv_line_sub
 
         return lv_line
 
@@ -3081,10 +3086,12 @@ class radial_profile_analysis():
         
         elif threshold_map == "NMF":
             lv_tot = []
+            lv_sub = []
             for lv in range(self.num_comp):
                 fig_tot, ax_tot = plt.subplots(1, 2, figsize=(16, 6), dpi=100)
                 sp_tot = np.zeros_like(self.edx_range)
                 total_num = 0
+                sub_lv = []
                 for i in range(len(self.subfolders)):
                     num_img = len(self.edx_split[i])
                     grid_size = int(np.around(np.sqrt(num_img)))
@@ -3126,6 +3133,8 @@ class radial_profile_analysis():
                         sp_sub /= sub_num
                     ax_tot[1].plot(self.edx_range[self.edx_range_ind[0]:self.edx_range_ind[1]], sp_sub[self.edx_offset_ind[0]:self.edx_offset_ind[1]], c=self.color_rep[i+1], label=self.subfolders[i])
 
+                    sub_lv.append(sp_sub)
+
                 if total_num != 0:
                     sp_tot /= total_num
                 lv_tot.append(sp_tot)
@@ -3133,6 +3142,8 @@ class radial_profile_analysis():
                 ax_tot[1].legend()
                 fig_tot.suptitle(self.subfolders[i]+' mean EDX spectrum for all high-coefficient maps for loading vector %d'%(lv+1))
                 fig_tot.tight_layout()
+
+                lv_sub.append(sub_lv)
 
             fig_lv, ax_lv = plt.subplots(1, 1, figsize=(12, 4), dpi=100)
             for l, line in enumerate(lv_tot):
@@ -3150,6 +3161,8 @@ class radial_profile_analysis():
                 plt.close(fig_lv)
             else:
                 plt.show()
+
+            self.edx_lv_sub = lv_sub
 
             return lv_tot
         
