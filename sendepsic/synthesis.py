@@ -4,14 +4,37 @@ import numpy as np
 import pandas as pd
 
 # Import from peer module
-from .acom import map_3d_orientations
+from . import texture
 
-def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='cubic', num_clusters=2):
+
+def _orientation_cell(orientation_map, phase_info):
+    """'<011> 61% (random 45%)': the pole family nearest the most area, for the beam and the scan-x direction."""
+    matrices = np.asarray(orientation_map.matrix)[..., 0, :, :].reshape(-1, 3, 3)
+    corr = np.asarray(orientation_map.corr)[..., 0].reshape(-1)
+    indexed = corr > phase_info["min_correlation"]
+    if not np.any(indexed):
+        return "no indexed pattern", "no indexed pattern"
+    cells = []
+    for dirs in texture.directions_from_matrices(matrices[indexed]):
+        idx, _ = texture.nearest_pole(dirs, phase_info["poles"], phase_info["group"])
+        shares = np.bincount(idx, minlength=len(phase_info["poles"])) / len(idx)
+        k = int(np.argmax(shares))
+        cells.append(f"{texture._uvw_str(phase_info['poles_uvw'][k])} {100 * shares[k]:.0f}% "
+                     f"(random {100 * phase_info['baseline'][k]:.0f}%)")
+    return cells[0], cells[1]
+
+
+def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='cubic', num_clusters=2, cif_paths=None,
+                                       min_correlation=0.0):
     """
     Performs a cross-analysis by merging results from:
       1. NMF components and area ratios (from radial_profile_analysis `rpa`)
       2. Crystallographic phase matching (from phase_analysis `pa`)
-      3. Dominant orientation clustering (from ACOM result pickle file `acom_pkl_path`)
+      3. Orientations from the ACOM result pickle file `acom_pkl_path` (whole-scan results, keyed
+         by scan): for each phase, the pole family nearest the most of the scan, from the
+         orientation matrices, beside its random-orientation baseline. cif_paths gives the
+         crystals (named by file name, as in the ACOM result); without them the orientation
+         columns read "N/A". crystal_system and num_clusters are kept for older calls and unused.
     Generates a unified Markdown synthesis report containing data tables and scientific insights.
     """
     # Load RPA from pickle if path is provided
@@ -56,6 +79,19 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
     
     # Check what RPA and PA attributes are available
     has_rpa = hasattr(rpa, 'loaded_data_path') and rpa.loaded_data_path
+
+    # symmetry, pole families and random baseline per phase, for the orientation columns
+    phase_infos = {}
+    if cif_paths:
+        import py4DSTEM
+        for cif_path in cif_paths:
+            name = os.path.basename(cif_path).split(".")[0]
+            crystal = py4DSTEM.process.diffraction.Crystal.from_CIF(cif_path)
+            group, _, system = texture.laue_group(crystal)
+            uvw = texture.DEFAULT_POLES[system]
+            kept_uvw, poles, _ = texture.merged_pole_families(uvw, texture.pole_vectors(crystal, uvw), group)
+            phase_infos[name] = {"group": group, "poles": poles, "poles_uvw": kept_uvw,
+                                 "baseline": texture.random_baseline(poles, group), "min_correlation": min_correlation}
     has_pa = hasattr(pa, 'match_results') and pa.match_results
     
     if not has_rpa:
@@ -122,28 +158,17 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
                     # Look for matching ACOM entries
                     matching_acom_key = None
                     for key in acom_results.keys():
-                        if "image_orientation" in key and sample_prefix in key:
+                        if key.endswith("_orientation_maps") and sample_prefix in key:
                             matching_acom_key = key
                             break
-                            
+
                     if matching_acom_key and phase_name in acom_results[matching_acom_key]:
-                        dominant_orientation = acom_results[matching_acom_key][phase_name]
-                        # Run orientation clustering
-                        out_of_plane = dominant_orientation[:, :, :, 0]
-                        in_plane = dominant_orientation[:, :, :, 1]
-                        
-                        oop_res = map_3d_orientations(out_of_plane, num_clusters=num_clusters, crystal_system=crystal_system, threshold=0.1)
-                        ip_res = map_3d_orientations(in_plane, num_clusters=num_clusters, crystal_system=crystal_system, threshold=0.1)
-                        
-                        if len(oop_res["centers"]) > 0:
-                            top_oop_idx = np.argmax([np.sum(oop_res["labels_grid"] == c) for c in range(len(oop_res["centers"]))])
-                            top_oop_pct = (np.sum(oop_res["labels_grid"] == top_oop_idx) / oop_res["labels_grid"].size) * 100
-                            oop_orient = f"{oop_res['cluster_names'][top_oop_idx]} ({top_oop_pct:.1f}%)"
-                            
-                        if len(ip_res["centers"]) > 0:
-                            top_ip_idx = np.argmax([np.sum(ip_res["labels_grid"] == c) for c in range(len(ip_res["centers"]))])
-                            top_ip_pct = (np.sum(ip_res["labels_grid"] == top_ip_idx) / ip_res["labels_grid"].size) * 100
-                            ip_orient = f"{ip_res['cluster_names'][top_ip_idx]} ({top_ip_pct:.1f}%)"
+                        if phase_name in phase_infos:
+                            # the whole scan's orientations, not only this component's areas
+                            oop_orient, ip_orient = _orientation_cell(acom_results[matching_acom_key][phase_name],
+                                                                      phase_infos[phase_name])
+                        else:
+                            oop_orient = ip_orient = "N/A (pass cif_paths)"
                 
                 rows.append([f"{sample_prefix} ({sub_name})", lv_name, phase_name, area_str, oop_orient, ip_orient])
                 
@@ -192,10 +217,10 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
                     report.append(f"- **In-Plane Orientations**: {', '.join(set(ip_list))}")
                     
             report.append("\n#### Epitaxy and Texture Insights")
-            report.append("By comparing the dominant out-of-plane and in-plane orientations, we can determine whether there is "
-                          "preferred grain growth (texture) or epitaxy. For example, if a specific phase consistently displays "
-                          "the same dominant out-of-plane pole (e.g., `~[100]`), this points to a strong growth direction preference "
-                          "normal to the substrate.")
+            report.append("Each orientation cell names the pole family nearest the most of the scan, for the beam (out-of-plane) "
+                          "and the scan-x (in-plane) direction, beside the share that uniformly random orientations give. "
+                          "A share well above its random share points to a preferred orientation; a share near it does not. "
+                          "The shares are taken over the whole scan, not only over the component's areas.")
     else:
         report.append("No identified phases available for trend analysis. Please run `phase_analysis` matching first.")
         
