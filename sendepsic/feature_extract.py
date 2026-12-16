@@ -122,6 +122,15 @@ class feature_extract():
         else:
             print("Default figure save path cleared. Figures will display in notebook.")
     def make_input(self, min_val=0.0, max_normalize=True, rescale_0to1=False, log_scale=False):
+        # every file must have the same number of channels; otherwise the reshape below
+        # would split rows across scan pixels (this happens when calibrations differ)
+        for i in range(self.num_img):
+            n_channel = self.data_storage[i].shape[-1]
+            if n_channel != self.num_dim:
+                name = self.file_adr[i] if self.file_adr is not None and i < len(self.file_adr) else "file %d"%(i+1)
+                raise ValueError("%s has %d channels in the cropped range, but the first file has %d. "
+                                 "The loaded files probably have different reciprocal pixel sizes."%(name, n_channel, self.num_dim))
+
         dataset_flat = []
         for i in range(self.num_img):
             dataset_flat.extend(self.data_storage[i].clip(min=min_val).reshape(-1, self.num_dim).tolist())
