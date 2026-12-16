@@ -29,7 +29,7 @@ from .utils import (
     data_load_3d, data_load_4d, zero_one_rescale, binning_SI,
     radial_indices, flattening, circle_flatten, indices_at_r,
     reshape_coeff, label_arrangement, profile_peak, simul_xrd_peak,
-    mmad_score, ConcaveHull
+    mmad_score, ConcaveHull, rebin_scan_to_256
 )
 from .feature_extract import feature_extract
 
@@ -149,10 +149,10 @@ class radial_profile_analysis():
             for e, adr in enumerate(file_adr_):
                 data = hs.load(adr)
                 print('original profile size = ', data.data.shape[-1])
+                scan_shape = data.data.shape[:2] # before any rebinning; the EDX map is cropped to it
                         
                 if rebin_256:
-                    if data.data.shape[1] > 250:
-                        data = data.rebin(scale=(2,2,1))
+                    data = rebin_scan_to_256(data)
                         
                 file_adr.append(adr)
                 data.data = data.data[:, :, :profile_length]
@@ -163,12 +163,12 @@ class radial_profile_analysis():
                     edx_data = hs.load(edx_adr_[e]).data
                     edx_adr.append(edx_adr_[e])
                     if roll_axis:
-                        edx_data = np.rollaxis(edx_data, 0, 3)[:data.data.shape[0], :data.data.shape[1]]
+                        # crop to the scan before rebinning, so both are rebinned from the same pixels
+                        edx_data = np.rollaxis(edx_data, 0, 3)[:scan_shape[0], :scan_shape[1]]
                     edx_data = hs.signals.Signal1D(edx_data)
                     
                     if rebin_256:
-                        if edx_data.data.shape[1] > 250:
-                            edx_data = edx_data.rebin(scale=(2,2,1))        
+                        edx_data = rebin_scan_to_256(edx_data)
                             
                     if data.data.shape[:2] != edx_data.data.shape[:2]:
                         raise ValueError("The scan shapes are different between 4DSTEM %s and EDX %s: %s vs %s"
@@ -225,8 +225,7 @@ class radial_profile_analysis():
                 data = hs.load(adr_)
                         
                 if rebin_256:
-                    if data.data.shape[1] > 250:
-                        data = data.rebin(scale=(2,2,1))
+                    data = rebin_scan_to_256(data)
                         
                 loaded_data_mean.append(adr_)
                 data.data = data.data[:, :, :profile_length]
@@ -274,8 +273,7 @@ class radial_profile_analysis():
                     self.zernike_length = data.data.shape[2]
 
                     if rebin_256:
-                        if data.data.shape[1] > 250:
-                            data = data.rebin(scale=(2,2,1))
+                        data = rebin_scan_to_256(data)
 
                     loaded_data_zernike.append(adr_)
                     zernike_list.append(data)
@@ -751,16 +749,17 @@ class radial_profile_analysis():
             print("Warning! wrong profile type!")
             return
         
+        # the preloaded profiles were rebinned when loaded (rebin_256), so they are not rebinned again here
         if profile_type == "zernike":
             self.run_SI = feature_extract(flat_adr, dat_dim=3, dat_unit='index j', cr_range=[0, self.zernike_length, 1], 
-                                    dat_scale=1, rescale=rescale_SI, DM_file=True, verbose=verbose, rebin_256=self.rebin_256, data_storage=preloaded_data)
+                                    dat_scale=1, rescale=rescale_SI, DM_file=True, verbose=verbose, rebin_256=False, data_storage=preloaded_data)
         else:
             if scale_crop:
                 self.run_SI = feature_extract(flat_adr, dat_dim=3, dat_unit='1/Å', cr_range=[self.from_, self.to_, self.pixel_size_inv_Ang], 
-                                        dat_scale=1, rescale=rescale_SI, DM_file=True, verbose=verbose, rebin_256=self.rebin_256, data_storage=preloaded_data)
+                                        dat_scale=1, rescale=rescale_SI, DM_file=True, verbose=verbose, rebin_256=False, data_storage=preloaded_data)
             else:
                 self.run_SI = feature_extract(flat_adr, dat_dim=3, dat_unit='1/Å', cr_range=[self.from_ind, self.to_ind, 1], 
-                                        dat_scale=self.pixel_size_inv_Ang, rescale=rescale_SI, DM_file=True, verbose=verbose, rebin_256=self.rebin_256, data_storage=preloaded_data)           
+                                        dat_scale=self.pixel_size_inv_Ang, rescale=rescale_SI, DM_file=True, verbose=verbose, rebin_256=False, data_storage=preloaded_data)           
 
         # NMF - prepare the input dataset
         self.run_SI.make_input(min_val=0.0, max_normalize=max_normalize, rescale_0to1=rescale_0to1)
@@ -1216,7 +1215,7 @@ class radial_profile_analysis():
         self.lv_coeff_area_std = lv_coeff_area_std
 
 
-    def NMF_summary_save(self, save=False, also_dp=False, log_scale_dp=True, also_tiff=False, fill_width=0.01, prominence_lv=0.001, prominence_profile=0.001, save_figure=False):
+    def NMF_summary_save(self, save=False, also_dp=False, log_scale_dp=True, also_tiff=False, fill_width=0.01, prominence_lv=0.001, prominence_profile=0.001, save_figure=False, save_dir=None):
         if self.global_save:
             save_figure = True
 
@@ -1231,10 +1230,10 @@ class radial_profile_analysis():
                 if also_dp:
                     dataset = hs.load(self.loaded_data_path[i][j][:-18]+'corrected_scaled.hspy')
                     if self.rebin_256:
-                        if dataset.data.shape[1] > 250:
-                            dataset = dataset.rebin(scale = (2,2,1,1))             
+                        dataset = rebin_scan_to_256(dataset)
                 
-                save_path = os.path.dirname(self.loaded_data_path[i][j]) # able to change the base directory for saving
+                # outputs go to save_dir, or the working folder of the run; never into the raw-data folders
+                save_path = save_dir if save_dir is not None else os.getcwd()
                 print("save directory: ", save_path)
                 data_name = os.path.basename(self.loaded_data_path[i][j]).split("_")
                 data_name = data_name[0]+'_'+data_name[1]
@@ -1262,7 +1261,8 @@ class radial_profile_analysis():
 
                 fig.suptitle(self.subfolders[i]+" - "+os.path.basename(self.loaded_data_path[i][j])[:15])
                 fig.tight_layout()
-                fig.savefig(save_path+'/'+data_name+"_summary.png")
+                if save:
+                    fig.savefig(save_path+'/'+data_name+"_summary.png")
                 if _eff_save is not None:
                     os.makedirs(os.path.dirname(os.path.abspath(_eff_save)), exist_ok=True)
                     base, ext = os.path.splitext(_eff_save)
@@ -1385,7 +1385,8 @@ class radial_profile_analysis():
                             ax_lv[2, 1].axis("off")
 
                     fig_lv.tight_layout()
-                    fig_lv.savefig(save_path+'/'+data_name+"_NMF_%d_lv_summary.png"%(lv+1))
+                    if save:
+                        fig_lv.savefig(save_path+'/'+data_name+"_NMF_%d_lv_summary.png"%(lv+1))
                     if _eff_save is not None:
                         os.makedirs(os.path.dirname(os.path.abspath(_eff_save)), exist_ok=True)
                         base, ext = os.path.splitext(_eff_save)
@@ -1400,7 +1401,7 @@ class radial_profile_analysis():
                     del dataset # release the occupied memory
 
           
-    def NMF_summary_save_specific(self, save=False, also_dp=False, log_scale_dp=True, also_tiff=False, fill_width=0.01, prominence_lv=0.001, prominence_profile=0.001, specific_data=[], save_figure=False):
+    def NMF_summary_save_specific(self, save=False, also_dp=False, log_scale_dp=True, also_tiff=False, fill_width=0.01, prominence_lv=0.001, prominence_profile=0.001, specific_data=[], save_figure=False, save_dir=None):
         if self.global_save:
             save_figure = True
 
@@ -1417,10 +1418,10 @@ class radial_profile_analysis():
                         if also_dp:
                             dataset = hs.load(self.loaded_data_path[i][j][:-18]+'corrected_scaled.hspy')
                             if self.rebin_256:
-                                if dataset.data.shape[1] > 250:
-                                    dataset = dataset.rebin(scale = (2,2,1,1))               
+                                dataset = rebin_scan_to_256(dataset)
 
-                        save_path = os.path.dirname(self.loaded_data_path[i][j]) # able to change the base directory for saving
+                        # outputs go to save_dir, or the working folder of the run; never into the raw-data folders
+                        save_path = save_dir if save_dir is not None else os.getcwd()
                         print("save directory: ", save_path)
                         data_name = os.path.basename(self.loaded_data_path[i][j]).split("_")
                         data_name = data_name[0]+'_'+data_name[1]
@@ -1448,7 +1449,8 @@ class radial_profile_analysis():
 
                         fig.suptitle(self.subfolders[i]+" - "+os.path.basename(self.loaded_data_path[i][j])[:15])
                         fig.tight_layout()
-                        fig.savefig(save_path+'/'+data_name+"_summary.png")
+                        if save:
+                            fig.savefig(save_path+'/'+data_name+"_summary.png")
                         if _eff_save is not None:
                             os.makedirs(os.path.dirname(os.path.abspath(_eff_save)), exist_ok=True)
                             base, ext = os.path.splitext(_eff_save)
@@ -1571,7 +1573,8 @@ class radial_profile_analysis():
                                     ax_lv[2, 1].axis("off")
 
                             fig_lv.tight_layout()
-                            fig_lv.savefig(save_path+'/'+data_name+"_NMF_%d_lv_summary.png"%(lv+1))
+                            if save:
+                                fig_lv.savefig(save_path+'/'+data_name+"_NMF_%d_lv_summary.png"%(lv+1))
                             if _eff_save is not None:
                                 os.makedirs(os.path.dirname(os.path.abspath(_eff_save)), exist_ok=True)
                                 base, ext = os.path.splitext(_eff_save)
@@ -1706,11 +1709,11 @@ class radial_profile_analysis():
             if virtual_4D:
                 dataset = hs.load(self.selected_data_path[:-18]+'corrected_scaled.hspy')
                 if self.rebin_256:
-                    if dataset.data.shape[1] > 250:
-                        dataset = dataset.rebin(scale = (2,2,1,1))
+                    dataset = rebin_scan_to_256(dataset)
 
             if save_path is None:
-                save_path = os.path.dirname(self.selected_data_path)
+                # the working folder of the run; never the raw-data folder
+                save_path = os.getcwd()
             print("save directory: ", save_path)
             data_name = os.path.basename(self.selected_data_path).split("_")
             data_name = data_name[0]+'_'+data_name[1]
@@ -1825,11 +1828,11 @@ class radial_profile_analysis():
             if virtual_4D:
                 dataset = hs.load(self.selected_data_path[:-18]+'corrected_scaled.hspy')
                 if self.rebin_256:
-                    if dataset.data.shape[1] > 250:
-                        dataset = dataset.rebin(scale = (2,2,1,1))
+                    dataset = rebin_scan_to_256(dataset)
 
             if save_path is None:
-                save_path = os.path.dirname(self.selected_data_path)
+                # the working folder of the run; never the raw-data folder
+                save_path = os.getcwd()
             print("save directory: ", save_path)
             data_name = os.path.basename(self.selected_data_path).split("_")
             data_name = data_name[0]+'_'+data_name[1]
@@ -2017,6 +2020,10 @@ class radial_profile_analysis():
         self.mean_rmp = {}
         self.num_pixel = {}
         self.dp_storage = {}
+        self.dp_num_pixel = {}
+        self.dp_mask_pixel = {}
+        self.mask_num_pixel = {}
+        self.num_areas = {}
         self.failed_outlines = []
         for s in range(len(self.subfolders)):
             if self.simult_edx and self.edx_range_flag:    
@@ -2038,6 +2045,11 @@ class radial_profile_analysis():
 
             for i in range(self.num_comp):
                 self.dp_storage['sub_index_%d_LV%d'%(s+1, i+1)] = []
+                # pixels summed into each saved pattern (its outline) and the area's mask pixels
+                self.dp_num_pixel['sub_index_%d_LV%d'%(s+1, i+1)] = []
+                self.dp_mask_pixel['sub_index_%d_LV%d'%(s+1, i+1)] = []
+                self.mask_num_pixel['sub_index_%d_LV%d'%(s+1, i+1)] = 0
+                self.num_areas['sub_index_%d_LV%d'%(s+1, i+1)] = 0
 
 
         self.num_lv_pixel_split = []
@@ -2072,29 +2084,20 @@ class radial_profile_analysis():
                 else:
                     self.effective_small_area(data_key=data_key, threshold_map="NMF", eps=eps, min_sample=min_sample, visual_result=False)
                     
-                self.small_area_investigation(visual_cluster=False, visual_dp=False, save=False, also_tiff=False, virtual_4D=virtual_4D,
+                # the per-area patterns are summed below over each area's outline pixels, the same
+                # pixels as its profile and EDX, so the 4D data is loaded here rather than there
+                self.small_area_investigation(visual_cluster=False, visual_dp=False, save=False, also_tiff=False, virtual_4D=False,
                                               boundary_method=boundary_method_val, concave_ratio=concave_ratio_val)
                 
                 self.sub_clustered_lv.append(self.clustered_lv)
                 self.sub_centroid_lv.append(self.centroid_lv)
                 self.sub_boundary_lv.append(self.boundary_lv)
                 
-                datacube = []
-                lv_label = []
-
                 if virtual_4D:
-                    for lv in range(self.num_comp):
-                        label = [lv+1] * len(self.virtual_lv[lv])
-                        lv_label.extend(label)
-                        if virtual_4D:
-                            datacube.extend(self.virtual_lv[lv])
-
-                    lv_label = np.asarray(lv_label)
-                    datacube = np.asarray(datacube).reshape(-1, dp_shape[0], dp_shape[1])
-                    for lv in range(self.num_comp):
-                        ind = np.where(lv_label == lv+1)[0]
-                        for k in ind:
-                            self.dp_storage['sub_index_%d_LV%d'%(i+1, lv+1)].append(datacube[k][crop_ind[0]:crop_ind[1], crop_ind[2]:crop_ind[3]].copy())
+                    dataset = hs.load(self.selected_data_path[:-18]+'corrected_scaled.hspy')
+                    if self.rebin_256:
+                        dataset = rebin_scan_to_256(dataset)
+                    data4d = dataset.data
                 
                 fig, ax = plt.subplots(1, 1, figsize=(5, 5))
                 ax.imshow(np.sum(self.radial_avg_split[self.sub_ind][self.img_ind].data, axis=2), cmap="gray")
@@ -2163,6 +2166,19 @@ class radial_profile_analysis():
                             self.mean_rvp['sub_index_%d_LV%d'%(i+1, lv+1)] += np.sum(self.radial_var_split[self.sub_ind][self.img_ind].data[inside_points[:, 0], inside_points[:, 1]], axis=0)
                             self.mean_rmp['sub_index_%d_LV%d'%(i+1, lv+1)] += np.sum(self.radial_avg_split[self.sub_ind][self.img_ind].data[inside_points[:, 0], inside_points[:, 1]], axis=0)
                             self.data_num_pixel['sub_index_%d_LV%d'%(i+1, lv+1)] += len(inside_points)
+                            n_mask = int(np.sum(label_cluster == area_label))
+                            self.mask_num_pixel['sub_index_%d_LV%d'%(i+1, lv+1)] += n_mask
+                            self.num_areas['sub_index_%d_LV%d'%(i+1, lv+1)] += 1
+                            if virtual_4D:
+                                # summed in chunks of pixels to bound the memory of the indexed copy
+                                pattern = np.zeros(data4d.shape[2:], dtype=np.float64)
+                                for c in range(0, len(inside_points), 128):
+                                    chunk = inside_points[c:c+128]
+                                    pattern += np.sum(data4d[chunk[:, 0], chunk[:, 1]], axis=0, dtype=np.float64)
+                                self.dp_storage['sub_index_%d_LV%d'%(i+1, lv+1)].append(pattern[crop_ind[0]:crop_ind[1], crop_ind[2]:crop_ind[3]].copy())
+                                self.dp_num_pixel['sub_index_%d_LV%d'%(i+1, lv+1)].append(len(inside_points))
+                                self.dp_mask_pixel['sub_index_%d_LV%d'%(i+1, lv+1)].append(n_mask)
+                                del pattern
                             # Store as numpy array (not .tolist()) to avoid ~5x Python object overhead
                             self.data_pos_pixel['sub_index_%d_LV%d'%(i+1, lv+1)].append(inside_points)
                             del inside_points  # free immediately; stored reference above keeps it alive
@@ -2193,8 +2209,8 @@ class radial_profile_analysis():
                         
                 self.sub_num_pixel.append(self.data_num_pixel)
                 self.sub_pos_pixel.append(self.data_pos_pixel)
-                if 'datacube' in locals():
-                    del datacube
+                if virtual_4D:
+                    del dataset, data4d
                 import gc
                 gc.collect()
             self.num_lv_pixel_split.append(self.sub_num_pixel)
@@ -2278,10 +2294,54 @@ class radial_profile_analysis():
                 plt.close(fig)
             else:
                 plt.show()
-            
+
         self.peak_sub = peak_sub
 
-    
+        # Windows found on all subfolders together, so every subfolder is mapped with the same
+        # windows. Each subfolder's profile is scaled to its own maximum and weighs the same.
+        scaled = []
+        for sp in total_sum_split:
+            tmp_sp = np.asarray(sp[self.range_ind[0]:self.range_ind[1]], dtype=float)
+            if np.max(tmp_sp) != 0:
+                tmp_sp = tmp_sp / np.max(tmp_sp)
+            scaled.append(tmp_sp)
+        pooled = np.mean(scaled, axis=0)
+        if np.max(pooled) != 0:
+            pooled = pooled / np.max(pooled)
+        peaks_all = find_peaks(pooled, height=height,
+                               width=width,
+                               threshold=threshold,
+                               distance=distance,
+                               prominence=prominence)[0]
+        peaks_all = peaks_all * self.pixel_size_inv_Ang + self.from_
+        self.peak_all = peaks_all
+        self.peak_half_width = fill_width
+        self.peak_profile_type = profile_type
+
+        print("Windows found on all subfolders together (used for every subfolder):")
+        fig, ax = plt.subplots(1, 1, figsize=(8, 6), dpi=100)
+        for i, tmp_sp in enumerate(scaled):
+            ax.plot(self.x_axis, tmp_sp, c=self.color_rep[i+1], lw=1, alpha=0.6, label=self.subfolders[i])
+        ax.plot(self.x_axis, pooled, c='k', lw=2, label="all subfolders")
+        for j, peak in enumerate(peaks_all):
+            print("%d peak position (1/Å):\t"%(j+1), peak, "  window: %.4f ~ %.4f"%(peak-fill_width, peak+fill_width))
+            ax.axvline(peak, ls=':', lw=1.5, c='k')
+            ax.fill_between([peak-fill_width, peak+fill_width], y1=np.max(pooled), y2=np.min(pooled), alpha=0.5, color='orange')
+            ax.text(peak, 1.0, "%d"%(j+1))
+        ax.set_xlabel('scattering vector (1/Å)')
+        ax.legend(loc="right")
+        fig.tight_layout()
+        if _eff_save is not None:
+            os.makedirs(os.path.dirname(os.path.abspath(_eff_save)), exist_ok=True)
+            base, ext = os.path.splitext(_eff_save)
+            if not ext:
+                ext = '.png'
+            fig.savefig(f"{base}_all_subfolders{ext}", bbox_inches='tight')
+            plt.close(fig)
+        else:
+            plt.show()
+
+
     def variance_map(self, sv_range=None, peaks=None, fill_width=0.1, visual_title=True, save_figure=False):
         if self.global_save:
             save_figure = True
@@ -2683,9 +2743,12 @@ class radial_profile_analysis():
                         sp = var_data[sy, sx][self.range_ind[0]:self.range_ind[1]]
                         xcor = np.correlate(self.int_sf[str_name]/np.max(self.int_sf[str_name]), sp/np.max(sp), mode='full')
                         xcor_val.append(np.max(xcor))
-                        xcor_sh.append(np.argmax(xcor))
+                        # in 'full' mode zero lag sits at index len(sp)-1; a profile lying s bins
+                        # above the reference in q peaks at index len(sp)-1-s
+                        xcor_sh.append((len(sp) - 1) - np.argmax(xcor))
                 xcor_val = np.asarray(xcor_val).reshape(var_data.shape[:2])
-                xcor_sh = np.asarray(xcor_sh).reshape(var_data.shape[:2])*self.pixel_size_inv_Ang - np.median(self.x_axis)
+                # shift of each pixel's profile from the reference, in 1/Å; positive = at higher q
+                xcor_sh = np.asarray(xcor_sh).reshape(var_data.shape[:2])*self.pixel_size_inv_Ang
                 xcor_val_list.append(xcor_val)
                 xcor_sh_list.append(xcor_sh)
             xcor_val_split.append(xcor_val_list)
@@ -3159,7 +3222,7 @@ class radial_profile_analysis():
             print("Warning! unavailable type!")
 
     
-    def summary_save_specific(self, sv_range=None, percentile_threshold=None, save=False, also_dp=False, log_scale_dp=False, also_tiff=False, specific_data=[], save_figure=False):
+    def summary_save_specific(self, sv_range=None, percentile_threshold=None, save=False, also_dp=False, log_scale_dp=False, also_tiff=False, specific_data=[], save_figure=False, save_dir=None):
         if self.global_save:
             save_figure = True
 
@@ -3175,7 +3238,8 @@ class radial_profile_analysis():
             for j in range(num_img):
                 for key in specific_data:
                     if key in self.loaded_data_path[i][j]:
-                        save_path = os.path.dirname(self.loaded_data_path[i][j]) # able to change the base directory for saving
+                        # outputs go to save_dir, or the working folder of the run; never into the raw-data folders
+                        save_path = save_dir if save_dir is not None else os.getcwd()
                         print("save directory: ", save_path)
                         data_name = os.path.basename(self.loaded_data_path[i][j]).split("_")
                         data_name = data_name[0]+'_'+data_name[1]
@@ -3222,8 +3286,7 @@ class radial_profile_analysis():
                         if also_dp and len(np.nonzero(th_map)[0]) != 0:
                             dataset = hs.load(self.loaded_data_path[i][j][:-18]+'corrected_scaled.hspy')
                             if self.rebin_256:
-                                if dataset.data.shape[1] > 250:
-                                    dataset = dataset.rebin(scale = (2,2,1,1))
+                                dataset = rebin_scan_to_256(dataset)
 
 
                             mean_dp = np.mean(dataset.data[np.where(th_map==1)], axis=0)
@@ -3353,7 +3416,7 @@ class radial_profile_analysis():
                         plt.show()
 
 
-    def summary_save(self, sv_range=None, percentile_threshold=None, save=False, also_dp=False, log_scale_dp=False, also_tiff=False, save_figure=False):
+    def summary_save(self, sv_range=None, percentile_threshold=None, save=False, also_dp=False, log_scale_dp=False, also_tiff=False, save_figure=False, save_dir=None):
         if self.global_save:
             save_figure = True
 
@@ -3367,7 +3430,8 @@ class radial_profile_analysis():
             max_dps = []
             mean_dps = []
             for j in range(num_img):
-                save_path = os.path.dirname(self.loaded_data_path[i][j]) # able to change the base directory for saving
+                # outputs go to save_dir, or the working folder of the run; never into the raw-data folders
+                save_path = save_dir if save_dir is not None else os.getcwd()
                 print("save directory: ", save_path)
                 data_name = os.path.basename(self.loaded_data_path[i][j]).split("_")
                 data_name = data_name[0]+'_'+data_name[1]
@@ -3414,8 +3478,7 @@ class radial_profile_analysis():
                 if also_dp and len(np.nonzero(th_map)[0]) != 0:
                     dataset = hs.load(self.loaded_data_path[i][j][:-18]+'corrected_scaled.hspy')
                     if self.rebin_256:
-                        if dataset.data.shape[1] > 250:
-                            dataset = dataset.rebin(scale = (2,2,1,1))
+                        dataset = rebin_scan_to_256(dataset)
                         
                     mean_dp = np.mean(dataset.data[np.where(th_map==1)], axis=0)
                     mean_dps.append(np.sum(dataset.data[np.where(th_map==1)], axis=0))
@@ -3583,6 +3646,9 @@ class radial_profile_analysis():
             report.append("## 4. Reciprocal Space Settings")
             report.append(f"- **Scattering Vector Range**: `[{self.from_unit:.4f}, {self.to_unit:.4f}] 1/Å` (Indices: `[{self.from_ind}, {self.to_ind}]`)")
             report.append(f"- **Reciprocal Pixel Size**: `{self.pixel_size_inv_Ang:.6f} 1/Å`")
+            if getattr(self, 'peak_all', None) is not None:
+                windows = ", ".join([f"{p-self.peak_half_width:.4f}~{p+self.peak_half_width:.4f}" for p in self.peak_all])
+                report.append(f"- **High-Variance Windows (1/Å, found on all subfolders together, {self.peak_profile_type} profiles)**: {windows if windows else 'none found'}")
             if hasattr(self, 'str_path') and self.str_path:
                 report.append("- **CIF Files Loaded**:")
                 for adr in self.str_path:
@@ -3647,6 +3713,24 @@ class radial_profile_analysis():
                 for lv, clustered_map in enumerate(self.clustered_lv):
                     num_clusters = int(np.max(clustered_map))
                     report.append(f"  - **LV{lv+1}**: {num_clusters} cluster(s) detected")
+            report.append("")
+
+        if getattr(self, 'mask_num_pixel', None):
+            report.append("## 7. Single-Phase Areas")
+            report.append("Profiles, EDX and the saved per-area patterns all use each area's outline pixels (every pixel inside its outer boundary). The mask pixels are the area's own above-threshold pixels.")
+            headers = ["Subfolder", "LV", "Areas", "Outline Pixels", "Mask Pixels"]
+            rows = []
+            for i, sub in enumerate(self.subfolders):
+                for lv in range(self.num_comp):
+                    key = 'sub_index_%d_LV%d'%(i+1, lv+1)
+                    rows.append([sub, f"LV{lv+1}", str(self.num_areas.get(key, 0)),
+                                 str(int(self.num_pixel.get(key, 0))), str(int(self.mask_num_pixel.get(key, 0)))])
+            table_lines = []
+            table_lines.append("| " + " | ".join(headers) + " |")
+            table_lines.append("| " + " | ".join(["---"] * len(headers)) + " |")
+            for row in rows:
+                table_lines.append("| " + " | ".join(row) + " |")
+            report.append("\n".join(table_lines))
             report.append("")
 
         return "\n".join(report)
