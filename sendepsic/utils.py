@@ -272,7 +272,7 @@ def simul_xrd_peak(adr, k_range, broadening, peak_prominence):
     return basename, from_cif, peaks
 
 def mmad_score(df_data, experimental_cols, target_structures=None):
-    if target_structures != None:
+    if target_structures:
         valid_targets_in_new_data = [s for s in target_structures if s in df_data.columns]
         missing_targets_in_new_data = [s for s in target_structures if s not in df_data.columns]
     else:

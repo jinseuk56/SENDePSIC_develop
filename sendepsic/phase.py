@@ -13,6 +13,13 @@ from .utils import (
     profile_peak, simul_xrd_peak, mmad_score
 )
 
+def _best_param_index(diffs_sub):
+    """Index of the parameter set with the largest mean score gap.
+    Sets with no finite gap (NaN) rank below every other set."""
+    mean_gaps = np.asarray(diffs_sub, dtype=float)[:, 0]
+    return np.argsort(np.where(np.isnan(mean_gaps), -np.inf, mean_gaps))[-1]
+
+
 class phase_analysis:
 
     def __init__(self):
@@ -48,7 +55,8 @@ class phase_analysis:
         self.num_comp = num_comp
         self.num_sub = num_sub
         
-        if self.target_structures == None:
+        if self.target_structures is None or len(self.target_structures) == 0:
+            # no target list given: every CIF in str_path is a candidate
             self.target_structures = []
             for adr in self.str_path:
                 self.target_structures.append(os.path.basename(adr).split('.')[0])
@@ -196,8 +204,17 @@ class phase_analysis:
                       num_good_match=1):
 
         if len(profile_step_list) != len(xrd_step_list):
-            print("The step sizes of the profile and xrd data must be aligned")
-            return
+            raise ValueError("profile_step_list and xrd_step_list must have the same length (one XRD step per profile step)")
+
+        self.matching_settings = {
+            "profile_step_list": list(profile_step_list),
+            "profile_prominence": profile_prominence,
+            "max_num_peaks": max_num_peaks,
+            "xrd_step_list": list(xrd_step_list),
+            "xrd_broadening_list": list(xrd_broadening_list),
+            "xrd_prominence_list": list(xrd_prominence_list),
+            "num_good_match": num_good_match,
+        }
 
         
         results = []
@@ -306,24 +323,38 @@ class phase_analysis:
             params_sub = []
             matchings_sub = []
             for r, result in enumerate(self.match_results[i]):
+                # result = [parameters, good_match, df_summary]; good_match holds the
+                # num_good_match best structures of every component, in rank order
+                good_match = result[1]
                 diff = []
-                for j in range(1, len(result)):
-                    if result[1][j][1] == result[1][j-1][1]:
-                        diff.append(np.abs(eval(result[1][j][3]) - eval(result[1][j-1][3])))
+                for j in range(1, len(good_match)):
+                    if good_match[j][1] == good_match[j-1][1]:
+                        upper, lower = float(good_match[j][3]), float(good_match[j-1][3])
+                        # a structure without simulated peaks scores "inf"; it gives no gap
+                        if np.isfinite(upper) and np.isfinite(lower):
+                            diff.append(np.abs(upper - lower))
 
-                diffs_sub.append([np.mean(diff), np.std(diff)])
+                if diff:
+                    diffs_sub.append([np.mean(diff), np.std(diff)])
+                else:
+                    diffs_sub.append([np.nan, np.nan])
                 params_sub.append(result[0])
                 matchings_sub.append(result[2].values)
 
             diffs_sub = np.asarray(diffs_sub)
             params_sub = np.asarray(params_sub)
             matchings_sub = np.asarray(matchings_sub)
-            sort_diff_ind = np.argsort(diffs_sub[:, 0])
-            
-            print("Three largest means of differences")
-            print(diffs_sub[sort_diff_ind[-1]], diffs_sub[sort_diff_ind[-2]], diffs_sub[sort_diff_ind[-3]])
+            mean_gaps = np.where(np.isnan(diffs_sub[:, 0]), -np.inf, diffs_sub[:, 0])
+            sort_diff_ind = np.argsort(mean_gaps)
+            best_ind = _best_param_index(diffs_sub)
+            if np.all(np.isnan(diffs_sub[:, 0])):
+                print("No parameter set gives a score gap: every component needs at least two structures "
+                      "with finite scores (num_good_match >= 2). The Diff result below is arbitrary.")
 
-            best_diff, best_params, best_match_result = diffs_sub[sort_diff_ind[-1]], params_sub[sort_diff_ind[-1]], matchings_sub[sort_diff_ind[-1]]
+            print("Largest means of differences (up to three)")
+            print(*[diffs_sub[ind] for ind in sort_diff_ind[::-1][:3]])
+
+            best_diff, best_params, best_match_result = diffs_sub[best_ind], params_sub[best_ind], matchings_sub[best_ind]
 
             print("Best result in terms of MMAD")
             print("Mean of MMAD differences between phases")
@@ -353,6 +384,7 @@ class phase_analysis:
 
             # Dictionary to store the #1 ranked structures for future use
             self.median_winners = {} 
+            self.median_scores = {}
 
             for i in range(self.num_sub):
                 sub_name = f"SI{i+1}"
@@ -405,12 +437,15 @@ class phase_analysis:
             
             # Dictionary to store the #1 ranked structures for future use
             self.frequency_winners = {} 
+            self.frequency_counts = {}
 
             for i in range(self.num_sub):
                 sub_name = f"SI{i+1}"
                 self.frequency_winners[sub_name] = {}
-                
-                ind = np.where(self.matchings[i] == 1)
+
+                # full ranking tables of every parameter set (does not need best_match_diff)
+                matchings_i = np.asarray([run[2].values for run in self.match_results[i]])
+                ind = np.where(matchings_i == 1)
                 print("*"*50)
                 print("Matching Result for Sub Index %d"%(i+1))
                 print("Best result in terms of frequency")
@@ -418,7 +453,7 @@ class phase_analysis:
                 
                 for lv in range(self.num_comp):
                     lv_name = f"LV{lv+1}"
-                    temp_sort = self.matchings[i][ind[0], ind[1]]
+                    temp_sort = matchings_i[ind[0], ind[1]]
                     ind_lv = np.where(temp_sort == lv_name)
                     
                     count = Counter(temp_sort[ind_lv[0]][:, 3])
@@ -459,8 +494,7 @@ class phase_analysis:
             # Reconstruct the best match result array from the diff method's stored variables
             diffs_sub = self.diffs[i]
             matchings_sub = self.matchings[i]
-            sort_diff_ind = np.argsort(diffs_sub[:, 0])
-            best_diff_match_result = matchings_sub[sort_diff_ind[-1]] 
+            best_diff_match_result = matchings_sub[_best_param_index(diffs_sub)]
 
             for lv in range(self.num_comp):
                 lv_name = f"LV{lv+1}"
@@ -529,6 +563,7 @@ class phase_analysis:
         self.centroid_lv_split = run_object["centroid_lv_split"]
 
         table_data = []
+        skipped = 0
         for i in range(len(self.centroid_lv_split)):
             sub_centroid = self.centroid_lv_split[i]
             for j in range(len(sub_centroid)):
@@ -545,10 +580,18 @@ class phase_analysis:
                             "Centroid X": ct[1],
                             "Area": small_area_split[i][j][lv][k]    
                             })
-                        except:
-                            pass
+                        except (IndexError, TypeError):
+                            skipped += 1
 
         self.df_summary = pd.DataFrame(table_data)
+        if skipped:
+            print(f"Warning: {skipped} centroids have no matching area entry and were left out of the neighbor table.")
+        if len(self.df_summary) > 0:
+            n_empty = int(np.sum(self.df_summary["Area"].values == 0))
+            if n_empty:
+                print(f"Warning: {n_empty} of {len(self.df_summary)} areas have no pixels in this file "
+                      "(their outline could not be filled, or they were cut as too large, when it was written). "
+                      "They stay in the neighbor table with area 0.")
 
     def area_analysis(self):
         label_list = np.unique(self.df_summary['LV'].values)
@@ -567,8 +610,9 @@ class phase_analysis:
             for label in label_list:            
                 area = self.df_summary[self.df_summary['LV'] == label]
                 area = area[area["Sub Index"] == sub_index]["Area"].values
-                mean_area_sub.append(np.mean(area))
-                std_area_sub.append(np.std(area))
+                # a component with no areas in this sample has no mean or spread
+                mean_area_sub.append(np.mean(area) if len(area) > 0 else np.nan)
+                std_area_sub.append(np.std(area) if len(area) > 0 else np.nan)
                 total_area_sub.append(np.sum(area))
 
             mean_areas.append(mean_area_sub)
@@ -587,7 +631,10 @@ class phase_analysis:
             print("Subfolder Index: %d"%(sub_index))
             print("LV\tMean\tSTD\tTotal\tPercentage")
             for i, label in enumerate(label_list):
-                print(f"{label}\t{int(mean_areas[s][i])}\t{std_areas[s][i]:.2f}\t{int(total_areas[s][i])}\t{total_areas[s][i]*100/np.sum(total_areas[s]):.1f}")
+                mean_text = f"{int(mean_areas[s][i])}" if np.isfinite(mean_areas[s][i]) else "-"
+                total_sum = np.sum(total_areas[s])
+                pct = total_areas[s][i]*100/total_sum if total_sum > 0 else 0.0
+                print(f"{label}\t{mean_text}\t{std_areas[s][i]:.2f}\t{int(total_areas[s][i])}\t{pct:.1f}")
 
     def closest_neighbor_analysis(self, prox_neighbors=3, plot_result=False, save_path=None):
         base_dir = self._default_figure_save_path if self._default_figure_save_path is not None else (os.getcwd() if self.global_save else None)
@@ -764,6 +811,10 @@ class phase_analysis:
         report.append(f"- **Crop Window**: `{self.crop}` (indices: `{self.crop[0]}~{self.crop[1]}`)")
         report.append(f"- **Number of Loading Vectors**: {self.num_comp}")
         report.append(f"- **Number of Sub-indices (Samples)**: {self.num_sub}")
+        if hasattr(self, 'matching_settings'):
+            report.append("- **MMAD Matching Settings**:")
+            for key, value in self.matching_settings.items():
+                report.append(f"  - `{key}`: {value}")
         report.append("")
         
         if hasattr(self, 'match_results') and self.match_results:
@@ -782,8 +833,7 @@ class phase_analysis:
                     sub_name = f"SI{i+1}"
                     diffs_sub = self.diffs[i]
                     matchings_sub = self.matchings[i]
-                    sort_diff_ind = np.argsort(diffs_sub[:, 0])
-                    best_diff_match_result = matchings_sub[sort_diff_ind[-1]] 
+                    best_diff_match_result = matchings_sub[_best_param_index(diffs_sub)] 
                     
                     for lv in range(self.num_comp):
                         lv_name = f"LV{lv+1}"
@@ -818,8 +868,7 @@ class phase_analysis:
                 for i in range(self.num_sub):
                     diffs_sub = self.diffs[i]
                     matchings_sub = self.matchings[i]
-                    sort_diff_ind = np.argsort(diffs_sub[:, 0])
-                    best_diff_match_result = matchings_sub[sort_diff_ind[-1]]
+                    best_diff_match_result = matchings_sub[_best_param_index(diffs_sub)]
                     for row in best_diff_match_result:
                         diff_rows.append([str(row[0]), str(row[1]), str(row[2]), str(row[3]), str(row[4])])
                 
@@ -840,8 +889,7 @@ class phase_analysis:
                     sel_rows = []
                     diffs_sub = self.diffs[i]
                     params_sub = self.params[i]
-                    sort_diff_ind = np.argsort(diffs_sub[:, 0])
-                    best_idx = sort_diff_ind[-1]
+                    best_idx = _best_param_index(diffs_sub)
                     
                     for r_idx in range(len(diffs_sub)):
                         p = params_sub[r_idx]
@@ -974,7 +1022,7 @@ class phase_analysis:
                     pct = (self.total_areas[s][i] * 100 / total_total) if total_total > 0 else 0.0
                     rows.append([
                         f"LV{label}",
-                        f"{int(self.mean_areas[s][i])}",
+                        f"{int(self.mean_areas[s][i])}" if np.isfinite(self.mean_areas[s][i]) else "-",
                         f"{self.std_areas[s][i]:.2f}",
                         f"{int(self.total_areas[s][i])}",
                         f"{pct:.1f}%"

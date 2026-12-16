@@ -1,6 +1,7 @@
 import os
 import glob
 import time
+import warnings
 import pickle
 import numpy as np
 import pandas as pd
@@ -32,10 +33,17 @@ from .utils import (
 )
 from .feature_extract import feature_extract
 
+
+def _file_name(adr):
+    # file name without folders; accepts both '/' and Windows '\\' separators
+    return adr.replace('\\', '/').split('/')[-1]
+
+
 class radial_profile_analysis():
     def __init__(self, base_dir, subfolders, profile_length, num_load, final_dir=None,
                  include_key=None, exclude_key=None, simult_edx=False, rebin_256=False, roll_axis=True, 
-                 verbose=True, zernike=False, use_gpu=False, boundary_method="custom", fill_method="shapely", concave_ratio=0.2):
+                 verbose=True, zernike=False, use_gpu=False, boundary_method="custom", fill_method="shapely", concave_ratio=0.2,
+                 selection_seed=None):
         
         now = time.localtime()
         self.formatted = time.strftime("%Y%m%d_%H%M%S", now)
@@ -67,109 +75,68 @@ class radial_profile_analysis():
         loaded_edx_path = []
         
         print(final_dir)
-        
-        for i, sub in enumerate(subfolders):
-            if final_dir == None or final_dir == [] or final_dir == '': 
-                file_adrs = glob.glob(base_dir+'/'+sub+'/*/*_azimuthal_var.hspy', recursive=True)
-                if file_adrs == []:
-                    print("Please make sure that the base directory and subfolder name are correct.")
-                    return
-                        
-            else:             
-                file_adrs = glob.glob(base_dir+'/'+sub+'/*/%s/*_azimuthal_var.hspy'%final_dir, recursive=True)
-                if file_adrs == []:
-                    print("Please make sure that the base directory and subfolder name are correct.")
-                    return
-                
-            if simult_edx:
-                edx_adrs = glob.glob(base_dir+'/'+sub+'/EDX/*.rpl', recursive=True)
-                edx_adrs.sort()
-                if edx_adrs == []:
-                    print("Please make sure that the base directory and subfolder name are correct.")
-                    return                
-            
-            file_adrs.sort()
 
-            if include_key == []:
-                key_list = []
-                edx_adr = []
-                keyword_ = list(exclude_key)
-                for adr in file_adrs:
-                    check = []
-                    for key in keyword_:
-                        if key in adr:
-                            check.append(1)
-                    if check == []:
-                        key_list.append(adr)
-                        if simult_edx:
-                            adr = adr.replace('\\', '/') # for Windows OS
-                            datetime = adr.split('/')[-1][:15]
-                            for adr in edx_adrs:
-                                if datetime in adr:
-                                    edx_adr.append(adr)
-                            
-                        
-                print(len(key_list))
-                key_list = np.asarray(key_list)
-                edx_adr = np.asarray(edx_adr)
-            
-                if len(key_list) > num_load:
-                    ri = np.random.choice(len(key_list), num_load, replace=False)
-                    file_adr_ = key_list[ri]
-                    if simult_edx:
-                        # print(key_list)
-                        # print(edx_adr)
-                        edx_adr_ = edx_adr[ri]
-                else:
-                    file_adr_ = key_list
-                    if simult_edx:
-                        edx_adr_ = edx_adr
-        
+        if include_key is None:
+            include_key = []
+        if exclude_key is None:
+            exclude_key = []
+
+        # Scans are drawn at random when a subfolder holds more files than num_load.
+        # The draw comes from a recorded seed, so the same selection can be repeated
+        # by passing selection_seed again.
+        if selection_seed is None:
+            selection_seed = int(np.random.SeedSequence().entropy % (2**63))
+        selection_rng = np.random.default_rng(selection_seed)
+        print("scan selection seed = %d (pass selection_seed=%d to repeat this selection)"%(selection_seed, selection_seed))
+
+        for i, sub in enumerate(subfolders):
+            if final_dir == None or final_dir == [] or final_dir == '':
+                file_pattern = base_dir+'/'+sub+'/*/*_azimuthal_var.hspy'
             else:
-                key_list = []
-                edx_adr = []
-                keyword_ = list(exclude_key)
-                for adr in file_adrs:
-                    for key in include_key:
-                        if key in adr:
-                            check = []
-                            for key in keyword_:
-                                if key in adr:
-                                    check.append(1)
-                            if check == []:
-                                key_list.append(adr)
-                                if simult_edx:
-                                    adr = adr.replace('\\', '/') # for Windows OS
-                                    datetime = adr.split('/')[-1][:15]
-                                    for adr in edx_adrs:
-                                        if datetime in adr:
-                                            edx_adr.append(adr)
-                
-                print(len(key_list))
-                edx_adr = np.asarray(edx_adr)
-                key_list = np.asarray(key_list)
-                
-                if len(key_list) > num_load:
-                    ri = np.random.choice(len(key_list), num_load, replace=False)
-                    file_adr_ = key_list[ri]
-                    if simult_edx:
-                        # print(edx_adr)
-                        edx_adr_ = edx_adr[ri]
-                else:
-                    file_adr_ = key_list
-                    if simult_edx:
-                        edx_adr_ = edx_adr                  
-                    
+                file_pattern = base_dir+'/'+sub+'/*/%s/*_azimuthal_var.hspy'%final_dir
+            file_adrs = sorted(glob.glob(file_pattern, recursive=True))
+            if file_adrs == []:
+                raise FileNotFoundError("No file matches '%s'. Please make sure that the base directory and subfolder name are correct."%file_pattern)
+
+            if simult_edx:
+                edx_pattern = base_dir+'/'+sub+'/EDX/*.rpl'
+                edx_adrs = sorted(glob.glob(edx_pattern, recursive=True))
+                if edx_adrs == []:
+                    raise FileNotFoundError("No file matches '%s'. Please make sure that the base directory and subfolder name are correct."%edx_pattern)
+
+            # keyword screening: a file is kept once, if it contains any include_key
+            # (or include_key is empty) and none of the exclude_key
+            key_list = []
+            for adr in file_adrs:
+                if include_key != [] and not any(key in adr for key in include_key):
+                    continue
+                if any(key in adr for key in exclude_key):
+                    continue
+                key_list.append(adr)
+            print(len(key_list))
+
+            # each scan is paired with the one EDX file that carries its datetime
+            # (the first 15 characters of the scan file name)
+            if simult_edx:
+                edx_list = []
+                for adr in key_list:
+                    datetime = _file_name(adr)[:15]
+                    matches = [e_adr for e_adr in edx_adrs if datetime in _file_name(e_adr)]
+                    if len(matches) != 1:
+                        raise ValueError("Scan %s needs exactly one EDX file with '%s' in its name in %s, but %d were found: %s"
+                                         %(adr, datetime, os.path.dirname(edx_pattern), len(matches), matches))
+                    edx_list.append(matches[0])
+
+            if len(key_list) > num_load:
+                ri = np.sort(selection_rng.choice(len(key_list), num_load, replace=False))
+            else:
+                ri = np.arange(len(key_list))
+            file_adr_ = [key_list[r] for r in ri]
+            if simult_edx:
+                edx_adr_ = [edx_list[r] for r in ri]
+
             print("number of data in subfolder '%s'"%sub)
-            #print(*file_adr_, sep='\n')
             print(len(file_adr_))
-            file_adr_.sort()
-            try:
-                edx_adr_.sort()
-            except:
-                print('No EDX files')
-            # for f_adr, e_adr in zip(file_adr_, edx_adr_):
-            #     print(f_adr.split('/')[-1], e_adr.split('/')[-1])
 
             edx_tmp_list = []
             edx_avg_list = []
@@ -204,10 +171,8 @@ class radial_profile_analysis():
                             edx_data = edx_data.rebin(scale=(2,2,1))        
                             
                     if data.data.shape[:2] != edx_data.data.shape[:2]:
-                        print("The scan shapes are different between 4DSTEM and EDX")
-                        print(adr)
-                        print(edx_adr_[e])
-                        return
+                        raise ValueError("The scan shapes are different between 4DSTEM %s and EDX %s: %s vs %s"
+                                         %(adr, edx_adr_[e], data.data.shape[:2], edx_data.data.shape[:2]))
 
                 if verbose:
                     print("radial profile data information")
@@ -254,14 +219,10 @@ class radial_profile_analysis():
                 data_name = os.path.basename(adr).split("_")
                 data_name = data_name[0]+'_'+data_name[1]
                 
-                try:
-                    adr_ = dir_path+"/"+data_name+"_azimuthal_mean.hspy"
-                    data = hs.load(adr_)
-
-                except:
-                    print('There is no mean profile data, so it will be replaced with variance profile data')
-                    adr_ = dir_path+"/"+data_name+"_variance.hspy"
-                    data = hs.load(adr_)
+                adr_ = dir_path+"/"+data_name+"_azimuthal_mean.hspy"
+                if not os.path.exists(adr_):
+                    raise FileNotFoundError("The mean profile file %s is missing for the variance profile file %s."%(adr_, adr))
+                data = hs.load(adr_)
                         
                 if rebin_256:
                     if data.data.shape[1] > 250:
@@ -331,7 +292,20 @@ class radial_profile_analysis():
             self.zernike_split = zernike_split
             self.zernike_sum_split = zernike_sum_split
             
+        # every file is analyzed with the first file's reciprocal pixel size,
+        # so files with a different one are named here
+        steps = [(path, step) for paths, sub_steps in zip(loaded_data_path, pixel_size_split)
+                 for path, step in zip(paths, sub_steps)]
+        ref_path, ref_step = steps[0]
+        differing = [(path, step) for path, step in steps if not np.isclose(step, ref_step, rtol=1e-6, atol=0.0)]
+        if differing:
+            warnings.warn("Reciprocal pixel sizes differ between the loaded files. Every file is analyzed with "
+                          "%.6f 1/Å, the value of %s, and the profiles are not resampled, so profiles and NMF "
+                          "results that pool these files are not comparable. Files with a different value:\n"%(ref_step, ref_path)
+                          + "\n".join("%.6f 1/Å  %s"%(step, path) for path, step in differing))
+
         self.pixel_size_inv_Ang = pixel_size_split[0][0]
+        self.selection_seed = selection_seed
         self.base_dir = base_dir
         self.subfolders = subfolders
         self.profile_length = profile_length
@@ -1612,6 +1586,20 @@ class radial_profile_analysis():
                             del dataset # release the occupied memory        
 
                                                 
+    def _select_data_by_key(self, data_key):
+        """Select the one loaded file whose path contains data_key."""
+        if data_key is None or str(data_key).strip() == '':
+            raise ValueError("data_key is blank. Give a keyword that appears in exactly one loaded file path, "
+                             "for example the datetime at the start of its file name.")
+        matches = [(i, j) for i in range(len(self.subfolders))
+                   for j in range(len(self.radial_var_split[i]))
+                   if data_key in self.loaded_data_path[i][j]]
+        if len(matches) != 1:
+            raise ValueError("data_key '%s' matches %d loaded files; it must match exactly one: %s"
+                             %(data_key, len(matches), [self.loaded_data_path[i][j] for i, j in matches]))
+        self.sub_ind, self.img_ind = matches[0]
+        self.selected_data_path = self.loaded_data_path[self.sub_ind][self.img_ind]
+
     def effective_small_area(self, data_key, threshold_map="NMF", algorithm="DBSCAN", eps=1.5, min_sample=16, visual_result=True, save_figure=False):
         if self.global_save:
             save_figure = True
@@ -1630,13 +1618,7 @@ class radial_profile_analysis():
             "min_sample": min_sample
         }
         if self.threshold_map_small == "NMF":
-            for i in range(len(self.subfolders)):
-                num_img = len(self.radial_var_split[i])
-                for j in range(num_img):
-                    if data_key in self.loaded_data_path[i][j]:
-                        self.selected_data_path = self.loaded_data_path[i][j]
-                        self.sub_ind = i
-                        self.img_ind = j
+            self._select_data_by_key(data_key)
             clustered_lv = []                
             for lv in range(self.num_comp):
                 binary_map = self.thresh_coeff_split[lv][self.sub_ind][self.img_ind]
@@ -1674,13 +1656,7 @@ class radial_profile_analysis():
             self.clustered_lv = clustered_lv
             
         if self.threshold_map_small == "variance":
-            for i in range(len(self.subfolders)):
-                num_img = len(self.radial_var_split[i])
-                for j in range(num_img):
-                    if data_key in self.loaded_data_path[i][j]:
-                        self.selected_data_path = self.loaded_data_path[i][j]
-                        self.sub_ind = i
-                        self.img_ind = j            
+            self._select_data_by_key(data_key)
 
             db = DBSCAN(eps=eps, min_samples=min_sample)
             binary_map = self.thresh_var_split[self.sub_ind][self.img_ind]
@@ -2041,6 +2017,7 @@ class radial_profile_analysis():
         self.mean_rmp = {}
         self.num_pixel = {}
         self.dp_storage = {}
+        self.failed_outlines = []
         for s in range(len(self.subfolders)):
             if self.simult_edx and self.edx_range_flag:    
                 for i in range(self.num_comp):
@@ -2121,14 +2098,16 @@ class radial_profile_analysis():
                 
                 fig, ax = plt.subplots(1, 1, figsize=(5, 5))
                 ax.imshow(np.sum(self.radial_avg_split[self.sub_ind][self.img_ind].data, axis=2), cmap="gray")
+                failed_outlines = []
                 for lv in range(self.num_comp):
                     label_cluster = self.clustered_lv[lv]
                     label_list = np.unique(label_cluster).astype(int)
                     for l in range(0, len(label_list)-1, 1):
+                        area_label = label_list[l+1]
                         try:
                             hull = self.boundary_lv[lv][l]
                             if fill_method_val == "scipy":
-                                cluster_mask = (label_cluster == l)
+                                cluster_mask = (label_cluster == area_label)
                                 filled_mask = binary_fill_holes(cluster_mask)
                                 inside_points = np.argwhere(filled_mask)
                                 if hull is not None and len(hull) > 0:
@@ -2164,26 +2143,34 @@ class radial_profile_analysis():
                                 inside_points = np.vstack((inside_points, hull))
                                 inside_points = np.unique(inside_points, axis=0).astype(int)
                             
-                            if cut_too_large != None and len(inside_points) > int(cut_too_large*size*(size-1)):
-                                self.data_pos_pixel['sub_index_%d_LV%d'%(i+1, lv+1)].append([])
-                            else:                           
-                                ax.scatter(inside_points[:, 1], inside_points[:, 0], s=0.5, color=self.color_rep[lv+1], alpha=0.5)
-                                
-                                if self.simult_edx and self.edx_range_flag: 
-                                    self.mean_edx['sub_index_%d_LV%d'%(i+1, lv+1)] += np.sum(self.edx_split[self.sub_ind][self.img_ind].data[inside_points[:, 0], inside_points[:, 1]], axis=0)
-                                    
-                                if self.zernike:
-                                    self.mean_zernike['sub_index_%d_LV%d'%(i+1, lv+1)] += np.sum(self.zernike_split[self.sub_ind][self.img_ind].data[inside_points[:, 0], inside_points[:, 1]], axis=0)
-                                    
-                                self.num_pixel['sub_index_%d_LV%d'%(i+1, lv+1)] += len(inside_points)
-                                self.mean_rvp['sub_index_%d_LV%d'%(i+1, lv+1)] += np.sum(self.radial_var_split[self.sub_ind][self.img_ind].data[inside_points[:, 0], inside_points[:, 1]], axis=0)
-                                self.mean_rmp['sub_index_%d_LV%d'%(i+1, lv+1)] += np.sum(self.radial_avg_split[self.sub_ind][self.img_ind].data[inside_points[:, 0], inside_points[:, 1]], axis=0)
-                                self.data_num_pixel['sub_index_%d_LV%d'%(i+1, lv+1)] += len(inside_points)
-                                # Store as numpy array (not .tolist()) to avoid ~5x Python object overhead
-                                self.data_pos_pixel['sub_index_%d_LV%d'%(i+1, lv+1)].append(inside_points)
-                                del inside_points  # free immediately; stored reference above keeps it alive
-                        except:
+                        except Exception as err:
+                            # the outline could not be filled: the area keeps its own mask pixels
+                            inside_points = np.argwhere(label_cluster == area_label).astype(int)
+                            failed_outlines.append((lv+1, l+1, len(inside_points), type(err).__name__))
+
+                        if cut_too_large != None and len(inside_points) > int(cut_too_large*size*(size-1)):
                             self.data_pos_pixel['sub_index_%d_LV%d'%(i+1, lv+1)].append([])
+                        else:                           
+                            ax.scatter(inside_points[:, 1], inside_points[:, 0], s=0.5, color=self.color_rep[lv+1], alpha=0.5)
+                            
+                            if self.simult_edx and self.edx_range_flag: 
+                                self.mean_edx['sub_index_%d_LV%d'%(i+1, lv+1)] += np.sum(self.edx_split[self.sub_ind][self.img_ind].data[inside_points[:, 0], inside_points[:, 1]], axis=0)
+                                
+                            if self.zernike:
+                                self.mean_zernike['sub_index_%d_LV%d'%(i+1, lv+1)] += np.sum(self.zernike_split[self.sub_ind][self.img_ind].data[inside_points[:, 0], inside_points[:, 1]], axis=0)
+                                
+                            self.num_pixel['sub_index_%d_LV%d'%(i+1, lv+1)] += len(inside_points)
+                            self.mean_rvp['sub_index_%d_LV%d'%(i+1, lv+1)] += np.sum(self.radial_var_split[self.sub_ind][self.img_ind].data[inside_points[:, 0], inside_points[:, 1]], axis=0)
+                            self.mean_rmp['sub_index_%d_LV%d'%(i+1, lv+1)] += np.sum(self.radial_avg_split[self.sub_ind][self.img_ind].data[inside_points[:, 0], inside_points[:, 1]], axis=0)
+                            self.data_num_pixel['sub_index_%d_LV%d'%(i+1, lv+1)] += len(inside_points)
+                            # Store as numpy array (not .tolist()) to avoid ~5x Python object overhead
+                            self.data_pos_pixel['sub_index_%d_LV%d'%(i+1, lv+1)].append(inside_points)
+                            del inside_points  # free immediately; stored reference above keeps it alive
+
+                if failed_outlines:
+                    print("%s: %d area outlines could not be filled, so those areas use their mask pixels only "
+                          "(LV, area number, pixels, error): %s"%(os.path.basename(adr), len(failed_outlines), failed_outlines))
+                self.failed_outlines.append([os.path.basename(adr), failed_outlines])
                 
                 if fig_save:
                     fig.savefig("%s_%s_single_phase_area.png"%(self.subfolders[i], data_key), dpi=100)
@@ -2517,7 +2504,8 @@ class radial_profile_analysis():
                 else:
                     plt.show()
 
-        elif percentile_threshold != None:     
+        elif abs_threshold == None and percentile_threshold != None:
+            # an abs_threshold given by the user takes precedence over the percentile
             thresh_var_split = []
             fig_tot, ax_tot = plt.subplots(1, 2, figsize=(16, 6), dpi=100)
             sp_tot = np.zeros(self.profile_length)
@@ -2531,6 +2519,7 @@ class radial_profile_analysis():
                     var_map = np.sum(self.radial_var_split[i][j].isig[self.sv_range[0]:self.sv_range[1]].data, axis=2)
                     temp_stored_values.extend(var_map.flatten().tolist())
             self.abs_threshold = np.percentile(temp_stored_values, percentile_threshold)
+            self.threshold_rule = "percentile %s, pooled over every loaded file"%percentile_threshold
 
             # leave the pixels of the high variances
             for i in range(len(self.subfolders)):
@@ -2593,6 +2582,7 @@ class radial_profile_analysis():
         elif abs_threshold != None:     
             thresh_var_split = []
             self.abs_threshold = abs_threshold
+            self.threshold_rule = "absolute value given by the user"
             fig_tot, ax_tot = plt.subplots(1, 2, figsize=(16, 6), dpi=100)
             sp_tot = np.zeros(self.profile_length)
             total_num = 0
@@ -2833,8 +2823,7 @@ class radial_profile_analysis():
 
         if self.simult_edx == False:
             self.edx_range_flag = False
-            print("Warning! EDX data not loaded!")
-            return
+            raise ValueError("EDX data are not loaded. Create radial_profile_analysis with simult_edx=True to use sum_edx.")
 
 
         self.edx_range_flag = True
@@ -3564,6 +3553,8 @@ class radial_profile_analysis():
         report.append(f"- **Subfolders**: {self.subfolders}")
         report.append(f"- **Profile Length**: {self.profile_length}")
         report.append(f"- **Number of Files to Load (per Subfolder)**: {self.num_load}")
+        if getattr(self, "selection_seed", None) is not None:
+            report.append(f"- **Scan Selection Seed**: `{self.selection_seed}`")
         report.append(f"- **Rebin 256**: {self.rebin_256}")
         report.append(f"- **Simultaneous EDX**: {self.simult_edx}")
         report.append(f"- **Zernike Moments**: {self.zernike}")

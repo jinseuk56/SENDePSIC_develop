@@ -6,7 +6,7 @@ import pandas as pd
 # Import from peer module
 from .acom import map_3d_orientations
 
-def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='cubic'):
+def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='cubic', num_clusters=2):
     """
     Performs a cross-analysis by merging results from:
       1. NMF components and area ratios (from radial_profile_analysis `rpa`)
@@ -35,9 +35,7 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
     if acom_pkl_path:
         actual_acom_path = acom_pkl_path
         if not os.path.exists(actual_acom_path):
-            alt_path = '/data/ryuserve/LHP/analysis/FA_BA/ctrl/ACOM_result.pkl'
-            if os.path.exists(alt_path):
-                actual_acom_path = alt_path
+            raise FileNotFoundError(f"ACOM result file not found: {actual_acom_path}")
         if os.path.exists(actual_acom_path):
             try:
                 with open(actual_acom_path, "rb") as f:
@@ -134,8 +132,8 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
                         out_of_plane = dominant_orientation[:, :, :, 0]
                         in_plane = dominant_orientation[:, :, :, 1]
                         
-                        oop_res = map_3d_orientations(out_of_plane, num_clusters=2, crystal_system=crystal_system, threshold=0.1)
-                        ip_res = map_3d_orientations(in_plane, num_clusters=2, crystal_system=crystal_system, threshold=0.1)
+                        oop_res = map_3d_orientations(out_of_plane, num_clusters=num_clusters, crystal_system=crystal_system, threshold=0.1)
+                        ip_res = map_3d_orientations(in_plane, num_clusters=num_clusters, crystal_system=crystal_system, threshold=0.1)
                         
                         if len(oop_res["centers"]) > 0:
                             top_oop_idx = np.argmax([np.sum(oop_res["labels_grid"] == c) for c in range(len(oop_res["centers"]))])
