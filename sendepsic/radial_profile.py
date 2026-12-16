@@ -32,6 +32,7 @@ from .utils import (
     mmad_score, ConcaveHull, rebin_scan_to_256, resample_profiles
 )
 from .feature_extract import feature_extract
+from .runrecord import new_run_dir, RunRecord, recorded
 
 
 def _format_scan_step(step):
@@ -48,13 +49,16 @@ class radial_profile_analysis():
     def __init__(self, base_dir, subfolders, profile_length, num_load, final_dir=None,
                  include_key=None, exclude_key=None, simult_edx=False, rebin_256=False, roll_axis=True, 
                  verbose=True, zernike=False, use_gpu=False, boundary_method="custom", fill_method="shapely", concave_ratio=0.2,
-                 selection_seed=None, q_step=None):
+                 selection_seed=None, q_step=None, output_dir=None):
         """q_step: the step (1/Å per channel) of the common q-grid used when the files' steps
-        differ. None takes the coarsest step among the files."""
+        differ. None takes the coarsest step among the files.
+        output_dir: the run's outputs and run record go into <output_dir>/<timestamp>/; None uses
+        the working folder."""
         
         now = time.localtime()
         self.formatted = time.strftime("%Y%m%d_%H%M%S", now)
         print(f"Formatted local time: {self.formatted}")
+        requested_profile_length = profile_length
 
         colors_yellows = [(1, 1, 1), (1, 1, 0.9), (1, 1, 0.7), (1, 1, 0.5), (0.9, 0.9, 0.3), (0.8, 0.8, 0.1)]
         cmap_yellows = mcolors.LinearSegmentedColormap.from_list("Yellows", colors_yellows)
@@ -397,12 +401,36 @@ class radial_profile_analysis():
         self.global_save = False
         self._custom_figure_save_path = None
         
+        # the run's own folder: every output of this run goes there, with its run record
+        self.run_dir = new_run_dir(output_dir, self.formatted)
+        self.run_record = RunRecord(self.run_dir, "radial_profile_analysis", self.formatted)
+        files = []
+        for i, sub in enumerate(subfolders):
+            for j, path in enumerate(loaded_data_path[i]):
+                files.append({"subfolder": sub, "file": path, "mean_file": loaded_data_mean_path[i][j],
+                              "edx_file": loaded_edx_path[i][j] if simult_edx else None,
+                              "q_step": pixel_size_split[i][j], "scan_step": scan_step_split[i][j]})
+        self.run_record.set_inputs(base_dir=base_dir, subfolders=subfolders, final_dir=final_dir,
+                                   profile_length_requested=requested_profile_length, profile_length_used=profile_length,
+                                   num_load=num_load, include_key=include_key, exclude_key=exclude_key,
+                                   selection_seed=selection_seed, q_step_declared=q_step, q_grid_step=self.q_grid_step,
+                                   q_resampled=self.q_resampled, rebin_256=rebin_256, simult_edx=simult_edx,
+                                   roll_axis=roll_axis, zernike=zernike, boundary_method=boundary_method,
+                                   fill_method=fill_method, concave_ratio=concave_ratio, files=files)
+        print("run folder (outputs and run_record.json):", self.run_dir)
         print("data loaded.")
+
+
+    def run_path(self, name):
+        """Path of an output file in this run's folder."""
+        return os.path.join(self.run_dir, name)
 
 
     @property
     def _default_figure_save_path(self):
-        return self._custom_figure_save_path if self._custom_figure_save_path is not None else os.getcwd()
+        if self._custom_figure_save_path is not None:
+            return self._custom_figure_save_path
+        return getattr(self, "run_dir", None) or os.getcwd()
 
     @_default_figure_save_path.setter
     def _default_figure_save_path(self, value):
@@ -777,7 +805,9 @@ class radial_profile_analysis():
             plt.show()
 
 
-    def NMF_decompose(self, num_comp, scale_crop=True, rescale_SI=False, max_normalize=False, rescale_0to1=True, profile_type="variance", verbose=True, tolerance=1E-4, coeff_map_type="absolute"):
+    def NMF_decompose(self, num_comp, scale_crop=True, rescale_SI=False, max_normalize=False, rescale_0to1=True, profile_type="variance", verbose=True, tolerance=1E-4, coeff_map_type="absolute", seed=None):
+        """seed: sets the NMF input order (and any other random draw of the fit); None draws a new
+        one, which is printed and recorded so the fit can be repeated exactly."""
         
         self.num_comp = num_comp
         self.NMF_profile_type = profile_type
@@ -824,7 +854,11 @@ class radial_profile_analysis():
                                         dat_scale=self.pixel_size_inv_Ang, rescale=rescale_SI, DM_file=True, verbose=verbose, rebin_256=False, data_storage=preloaded_data)           
 
         # NMF - prepare the input dataset
-        self.run_SI.make_input(min_val=0.0, max_normalize=max_normalize, rescale_0to1=rescale_0to1)
+        self.run_SI.make_input(min_val=0.0, max_normalize=max_normalize, rescale_0to1=rescale_0to1, seed=seed)
+        self.nmf_seed = self.run_SI.seed
+        print("NMF seed = %d (pass seed=%d to repeat this fit)" % (self.nmf_seed, self.nmf_seed))
+        if getattr(self, "run_record", None) is not None:
+            self.run_record.resolve(seed=self.nmf_seed)
 
         # NMF - NMF decomposition and visualization
         self.run_SI.ini_DR(method="nmf", num_comp=num_comp, result_visual=verbose, intensity_range=coeff_map_type, tolerance=tolerance)
@@ -1294,8 +1328,8 @@ class radial_profile_analysis():
                     if self.rebin_256:
                         dataset = rebin_scan_to_256(dataset)
                 
-                # outputs go to save_dir, or the working folder of the run; never into the raw-data folders
-                save_path = save_dir if save_dir is not None else os.getcwd()
+                # outputs go to save_dir, or this run's folder; never into the raw-data folders
+                save_path = save_dir if save_dir is not None else self.run_dir
                 print("save directory: ", save_path)
                 data_name = os.path.basename(self.loaded_data_path[i][j]).split("_")
                 data_name = data_name[0]+'_'+data_name[1]
@@ -1482,8 +1516,8 @@ class radial_profile_analysis():
                             if self.rebin_256:
                                 dataset = rebin_scan_to_256(dataset)
 
-                        # outputs go to save_dir, or the working folder of the run; never into the raw-data folders
-                        save_path = save_dir if save_dir is not None else os.getcwd()
+                        # outputs go to save_dir, or this run's folder; never into the raw-data folders
+                        save_path = save_dir if save_dir is not None else self.run_dir
                         print("save directory: ", save_path)
                         data_name = os.path.basename(self.loaded_data_path[i][j]).split("_")
                         data_name = data_name[0]+'_'+data_name[1]
@@ -1774,8 +1808,8 @@ class radial_profile_analysis():
                     dataset = rebin_scan_to_256(dataset)
 
             if save_path is None:
-                # the working folder of the run; never the raw-data folder
-                save_path = os.getcwd()
+                # this run's folder; never the raw-data folder
+                save_path = self.run_dir
             print("save directory: ", save_path)
             data_name = os.path.basename(self.selected_data_path).split("_")
             data_name = data_name[0]+'_'+data_name[1]
@@ -1893,8 +1927,8 @@ class radial_profile_analysis():
                     dataset = rebin_scan_to_256(dataset)
 
             if save_path is None:
-                # the working folder of the run; never the raw-data folder
-                save_path = os.getcwd()
+                # this run's folder; never the raw-data folder
+                save_path = self.run_dir
             print("save directory: ", save_path)
             data_name = os.path.basename(self.selected_data_path).split("_")
             data_name = data_name[0]+'_'+data_name[1]
@@ -2289,7 +2323,12 @@ class radial_profile_analysis():
             self.pos_lv_pixel_split.append(self.sub_pos_pixel)
             self.clustered_lv_split.append(self.sub_clustered_lv)
             self.centroid_lv_split.append(self.sub_centroid_lv)
-            self.boundary_lv_split.append(self.sub_boundary_lv)                       
+            self.boundary_lv_split.append(self.sub_boundary_lv)
+
+        if getattr(self, "run_record", None) is not None:
+            self.run_record.resolve(cluster_settings_per_scan=self.cluster_settings_per_scan,
+                                    failed_outlines=self.failed_outlines,
+                                    areas_per_component={k: v for k, v in self.num_areas.items()})
 
 
     def scattering_range_of_interest(self, profile_type="variance", str_name=None, fill_width=0.1, height=None, width=None, threshold=None, distance=None, prominence=0.001, save_figure=False):
@@ -2389,6 +2428,8 @@ class radial_profile_analysis():
         self.peak_all = peaks_all
         self.peak_half_width = fill_width
         self.peak_profile_type = profile_type
+        if getattr(self, "run_record", None) is not None:
+            self.run_record.resolve(windows=[[p - fill_width, p + fill_width] for p in peaks_all])
 
         print("Windows found on all subfolders together (used for every subfolder):")
         fig, ax = plt.subplots(1, 1, figsize=(8, 6), dpi=100)
@@ -3310,8 +3351,8 @@ class radial_profile_analysis():
             for j in range(num_img):
                 for key in specific_data:
                     if key in self.loaded_data_path[i][j]:
-                        # outputs go to save_dir, or the working folder of the run; never into the raw-data folders
-                        save_path = save_dir if save_dir is not None else os.getcwd()
+                        # outputs go to save_dir, or this run's folder; never into the raw-data folders
+                        save_path = save_dir if save_dir is not None else self.run_dir
                         print("save directory: ", save_path)
                         data_name = os.path.basename(self.loaded_data_path[i][j]).split("_")
                         data_name = data_name[0]+'_'+data_name[1]
@@ -3502,8 +3543,8 @@ class radial_profile_analysis():
             max_dps = []
             mean_dps = []
             for j in range(num_img):
-                # outputs go to save_dir, or the working folder of the run; never into the raw-data folders
-                save_path = save_dir if save_dir is not None else os.getcwd()
+                # outputs go to save_dir, or this run's folder; never into the raw-data folders
+                save_path = save_dir if save_dir is not None else self.run_dir
                 print("save directory: ", save_path)
                 data_name = os.path.basename(self.loaded_data_path[i][j]).split("_")
                 data_name = data_name[0]+'_'+data_name[1]
@@ -3688,8 +3729,12 @@ class radial_profile_analysis():
         report.append(f"- **Subfolders**: {self.subfolders}")
         report.append(f"- **Profile Length**: {self.profile_length}")
         report.append(f"- **Number of Files to Load (per Subfolder)**: {self.num_load}")
+        if getattr(self, "run_dir", None):
+            report.append(f"- **Run Folder** (outputs and run_record.json): `{self.run_dir}`")
         if getattr(self, "selection_seed", None) is not None:
             report.append(f"- **Scan Selection Seed**: `{self.selection_seed}`")
+        if getattr(self, "nmf_seed", None) is not None:
+            report.append(f"- **NMF Seed**: `{self.nmf_seed}`")
         report.append(f"- **Rebin 256**: {self.rebin_256}")
         report.append(f"- **Simultaneous EDX**: {self.simult_edx}")
         report.append(f"- **Zernike Moments**: {self.zernike}")
@@ -3843,3 +3888,13 @@ class radial_profile_analysis():
             pickle.dump(self, f)
         print(f"Object state successfully saved to {filepath}")
             
+
+
+# Steps whose settings go into the run record (calls made inside another recorded step are not
+# recorded again).
+for _name in ("basic_setup", "center_beam_alignment_check", "NMF_decompose", "NMF_comparison", "effective_small_area",
+              "small_area_investigation", "single_phase_investigation", "scattering_range_of_interest", "variance_map",
+              "high_variance_map", "Xcorrel", "NMF_summary_save", "NMF_summary_save_specific", "summary_save",
+              "summary_save_specific", "sum_edx"):
+    if hasattr(radial_profile_analysis, _name):
+        setattr(radial_profile_analysis, _name, recorded(getattr(radial_profile_analysis, _name)))
