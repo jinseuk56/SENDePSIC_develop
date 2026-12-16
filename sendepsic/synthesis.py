@@ -98,7 +98,7 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
         report.append("*Error: Radial Profile Analysis data not loaded in the provided rpa object.*")
         return "\n".join(report)
         
-    headers = ["Sample (Sub Index)", "Component", "Identified Phase Structure", "Area Ratio % (px)", "Dominant Out-of-Plane", "Dominant In-Plane"]
+    headers = ["Sample (Sub Index)", "Component", "Identified Phase Structure", "Label From", "Area Ratio % (px)", "Dominant Out-of-Plane", "Dominant In-Plane"]
     rows = []
     
     for i, sub in enumerate(rpa.subfolders):
@@ -117,13 +117,16 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
                 
                 # Phase identification lookup
                 phase_name = "Unknown Phase"
+                label_from = "-"
                 if has_pa:
                     # Try Median Winner
                     if hasattr(pa, 'median_winners') and sub_name in pa.median_winners:
                         phase_name = pa.median_winners[sub_name].get(lv_name, "Unknown")
+                        label_from = "Median rule"
                     # Try Frequency Winner
                     elif hasattr(pa, 'frequency_winners') and sub_name in pa.frequency_winners:
                         phase_name = pa.frequency_winners[sub_name].get(lv_name, "Unknown")
+                        label_from = "Frequency rule"
                     # Try Diff Winner
                     elif hasattr(pa, 'matchings') and pa.matchings and hasattr(pa, 'diffs') and pa.diffs:
                         diffs_sub = pa.diffs[i]
@@ -133,6 +136,7 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
                         for row in best_diff_match:
                             if row[1] == lv_name and row[2] == 1:
                                 phase_name = row[3]
+                                label_from = "Diff rule (per sample)"
                                 break
                     # Try raw match_results
                     elif hasattr(pa, 'match_results') and len(pa.match_results[i]) > 0:
@@ -141,6 +145,7 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
                         for match in good_matches:
                             if match[1] == lv_name:
                                 phase_name = match[2]
+                                label_from = "first parameter set only"
                                 break
                 
                 # Area ratio calculation
@@ -170,7 +175,7 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
                         else:
                             oop_orient = ip_orient = "N/A (pass cif_paths)"
                 
-                rows.append([f"{sample_prefix} ({sub_name})", lv_name, phase_name, area_str, oop_orient, ip_orient])
+                rows.append([f"{sample_prefix} ({sub_name})", lv_name, phase_name, label_from, area_str, oop_orient, ip_orient])
                 
     table_lines = []
     table_lines.append("| " + " | ".join(headers) + " |")
@@ -199,7 +204,8 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
             valid_phases_with_area["Area_Val"] = valid_phases_with_area["Area Ratio % (px)"].str.replace("%", "").astype(float)
             grouped_area = valid_phases_with_area.groupby("Identified Phase Structure")["Area_Val"].mean().sort_values(ascending=False)
             highest_area_phase = grouped_area.index[0]
-            report.append(f"- **Highest Volume Fraction**: **{highest_area_phase}** shows the highest average area coverage of **{grouped_area.iloc[0]:.1f}%** in regions where it is present.")
+            report.append(f"- **Highest Volume Fraction**: **{highest_area_phase}** shows the highest average area coverage of **{grouped_area.iloc[0]:.1f}%** in regions where it is present. "
+                          "These area ratios come from masks pooled over all files by a percentile threshold, so their average is fixed by the threshold.")
             report.append(f"  - Full phase average area coverage: " + ", ".join([f"{p}: {v:.1f}%" for p, v in grouped_area.items()]))
             
         # Check preferred orientation (texture)

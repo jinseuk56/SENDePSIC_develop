@@ -122,8 +122,9 @@ class feature_extract():
         else:
             print("Default figure save path cleared. Figures will display in notebook.")
     def make_input(self, min_val=0.0, max_normalize=True, rescale_0to1=False, log_scale=False, seed=None):
-        """seed: the random input order of the fit (and any other draw of the fit); None draws a
-        new seed. The same seed reproduces the old global-state draw after np.random.seed(seed)."""
+        """seed: the random input order and the random start of the fit (ini_DR draws from the same
+        generator); None draws a new seed. The same seed reproduces the old global-state draws after
+        np.random.seed(seed)."""
         # every file must have the same number of channels; otherwise the reshape below
         # would split rows across scan pixels (this happens when calibrations differ)
         for i in range(self.num_img):
@@ -172,7 +173,10 @@ class feature_extract():
         _eff_save = save_path if save_path is not None else (os.path.join(base_dir, 'ini_DR') if base_dir is not None else None)
         self.DR_num_comp = num_comp
         if method=="nmf":
-            self.DR = NMF(n_components=num_comp, init="nndsvda", solver="mu", max_iter=max_iteration, verbose=result_visual, tol=tolerance)
+            # the nndsvda start uses a randomized SVD: it draws from the same seeded generator as the
+            # input order, so a seed fixes the whole fit (unseeded, two fits can differ)
+            self.DR = NMF(n_components=num_comp, init="nndsvda", solver="mu", max_iter=max_iteration, verbose=result_visual, tol=tolerance,
+                          random_state=getattr(self, "_rng", None))
             self.DR_coeffs = self.DR.fit_transform(self.dataset_input)
             self.DR_comp_vectors = self.DR.components_
         elif method=="pca":

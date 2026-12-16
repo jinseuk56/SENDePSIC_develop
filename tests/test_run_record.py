@@ -80,14 +80,14 @@ def check_nmf_seed(tmp):
         run.basic_setup([], 0.0, base.PROFILE_LENGTH * base.STEP, visual=False)
         run.NMF_decompose(2, verbose=False, seed=123)
         coeffs.append(run.run_SI.DR_coeffs.copy())
-    # the same seed gives the same fit up to rounding: multithreaded BLAS may sum in another order
-    assert np.allclose(coeffs[0], coeffs[1], rtol=1e-4, atol=1e-5), np.abs(coeffs[0] - coeffs[1]).max()
+    # the same seed gives the same fit (the seed also drives the randomized-SVD start of the NMF)
+    assert np.array_equal(coeffs[0], coeffs[1]), np.abs(coeffs[0] - coeffs[1]).max()
     # an unset seed is drawn, printed, recorded and repeats the fit when passed back
     run.NMF_decompose(2, verbose=False)
     drawn, first = run.nmf_seed, run.run_SI.DR_coeffs.copy()
     assert load_record(run)["steps"][-1]["resolved"]["seed"] == drawn
     run.NMF_decompose(2, verbose=False, seed=drawn)
-    assert np.allclose(first, run.run_SI.DR_coeffs, rtol=1e-4, atol=1e-5)
+    assert np.array_equal(first, run.run_SI.DR_coeffs)
     # seed 0 gives the input order the old code drew after np.random.seed(0)
     run.NMF_decompose(2, verbose=False, seed=0)
     np.random.seed(0)
