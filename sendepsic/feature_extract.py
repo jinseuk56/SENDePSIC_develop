@@ -5,7 +5,7 @@ import matplotlib.cm as cm
 import matplotlib.patheffects as path_effects
 from sklearn.decomposition import NMF, PCA
 
-from .utils import data_load_3d, zero_one_rescale, reshape_coeff
+from .utils import data_load_3d, zero_one_rescale, reshape_coeff, rebin_scan_to_256
 
 class feature_extract():
     def __init__(self, adr, dat_dim, dat_unit, cr_range=None, dat_scale=1, rescale=True, DM_file=True, verbose=True, rebin_256=False, data_storage=None):
@@ -51,8 +51,8 @@ class feature_extract():
                     else:
                         temp_sig = temp
                     # Apply optional rebinning if requested (for 3D datasets)
-                    if rebin_256 and temp_sig.data.shape[1] > 250:
-                        temp_sig = temp_sig.rebin(scale=(2, 2, 1))
+                    if rebin_256:
+                        temp_sig = rebin_scan_to_256(temp_sig)
                     temp_arr = temp_sig.data.copy()
                 else:
                     # Raw numpy array
