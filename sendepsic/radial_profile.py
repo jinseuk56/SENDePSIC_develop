@@ -29,9 +29,14 @@ from .utils import (
     data_load_3d, data_load_4d, zero_one_rescale, binning_SI,
     radial_indices, flattening, circle_flatten, indices_at_r,
     reshape_coeff, label_arrangement, profile_peak, simul_xrd_peak,
-    mmad_score, ConcaveHull, rebin_scan_to_256
+    mmad_score, ConcaveHull, rebin_scan_to_256, resample_profiles
 )
 from .feature_extract import feature_extract
+
+
+def _format_scan_step(step):
+    """'6.25 nm x 6.25 nm' from ((6.25, 'nm'), (6.25, 'nm'))."""
+    return " x ".join("%g %s"%(scale, units) for scale, units in step)
 
 
 def _file_name(adr):
@@ -43,7 +48,9 @@ class radial_profile_analysis():
     def __init__(self, base_dir, subfolders, profile_length, num_load, final_dir=None,
                  include_key=None, exclude_key=None, simult_edx=False, rebin_256=False, roll_axis=True, 
                  verbose=True, zernike=False, use_gpu=False, boundary_method="custom", fill_method="shapely", concave_ratio=0.2,
-                 selection_seed=None):
+                 selection_seed=None, q_step=None):
+        """q_step: the step (1/Å per channel) of the common q-grid used when the files' steps
+        differ. None takes the coarsest step among the files."""
         
         now = time.localtime()
         self.formatted = time.strftime("%Y%m%d_%H%M%S", now)
@@ -71,6 +78,7 @@ class radial_profile_analysis():
         radial_var_split = []
         radial_var_sum_split = []
         pixel_size_split = []
+        scan_step_split = []
         loaded_data_path = []
         loaded_edx_path = []
         
@@ -188,6 +196,8 @@ class radial_profile_analysis():
                 radial_var_list.append(data)
                 avg_radial_var_list.append(local_radial_var_sum.data)
                 pixel_size_list.append(pixel_size_inv_Ang)
+                # real-space step of the scan as analyzed (after any rebinning), per navigation axis
+                scan_step_list.append(tuple((ax.scale, str(ax.units)) for ax in data.axes_manager.navigation_axes))
                 if simult_edx:
                     edx_tmp_list.append(edx_data)
                     edx_avg_list.append(edx_data.mean().data)
@@ -197,6 +207,7 @@ class radial_profile_analysis():
             radial_var_split.append(radial_var_list)
             radial_var_sum_split.append(avg_radial_var_list)
             pixel_size_split.append(pixel_size_list)
+            scan_step_split.append(scan_step_list)
         
             loaded_data_path.append(file_adr)
 
@@ -290,19 +301,70 @@ class radial_profile_analysis():
             self.zernike_split = zernike_split
             self.zernike_sum_split = zernike_sum_split
             
-        # every file is analyzed with the first file's reciprocal pixel size,
-        # so files with a different one are named here
+        # One q-grid for every file. When the files' reciprocal steps differ (or a q_step is
+        # declared), every variance and mean profile is resampled onto one grid, keeping its
+        # integral over q, so the same channel means the same q in every file.
+        signals = [sig for sub in radial_var_split for sig in sub] + [sig for sub in radial_avg_split for sig in sub]
+        file_steps = [sig.axes_manager[-1].scale for sig in signals]
+        grid_step = float(q_step) if q_step is not None else max(file_steps)
+        self.q_resampled = any(not np.isclose(step, grid_step, rtol=1e-6, atol=0.0) for step in file_steps)
         steps = [(path, step) for paths, sub_steps in zip(loaded_data_path, pixel_size_split)
                  for path, step in zip(paths, sub_steps)]
-        ref_path, ref_step = steps[0]
-        differing = [(path, step) for path, step in steps if not np.isclose(step, ref_step, rtol=1e-6, atol=0.0)]
-        if differing:
-            warnings.warn("Reciprocal pixel sizes differ between the loaded files. Every file is analyzed with "
-                          "%.6f 1/Å, the value of %s, and the profiles are not resampled, so profiles and NMF "
-                          "results that pool these files are not comparable. Files with a different value:\n"%(ref_step, ref_path)
-                          + "\n".join("%.6f 1/Å  %s"%(step, path) for path, step in differing))
+        if self.q_resampled:
+            upper = min((sig.data.shape[-1] - 0.5) * sig.axes_manager[-1].scale for sig in signals)
+            n_grid = int(np.floor(upper / grid_step + 0.5))
+            for split, sum_split in ((radial_var_split, radial_var_sum_split), (radial_avg_split, radial_avg_sum_split)):
+                for i, sub in enumerate(split):
+                    sums = []
+                    for j, sig in enumerate(sub):
+                        step = sig.axes_manager[-1].scale
+                        if np.isclose(step, grid_step, rtol=1e-6, atol=0.0):
+                            new_data = sig.data[..., :n_grid]
+                        else:
+                            new_data = resample_profiles(sig.data, step, grid_step, n_grid)
+                        new_sig = hs.signals.Signal1D(new_data)
+                        for k, ax in enumerate(sig.axes_manager.navigation_axes):
+                            new_ax = new_sig.axes_manager.navigation_axes[k]
+                            new_ax.scale, new_ax.offset, new_ax.units, new_ax.name = ax.scale, ax.offset, ax.units, ax.name
+                        sig_ax = new_sig.axes_manager[-1]
+                        sig_ax.scale, sig_ax.offset = grid_step, 0.0
+                        sig_ax.units, sig_ax.name = sig.axes_manager[-1].units, sig.axes_manager[-1].name
+                        sub[j] = new_sig
+                        sums.append(new_data.mean(axis=(0, 1)))
+                    sum_split[i] = np.asarray(sums) if isinstance(sum_split[i], np.ndarray) else sums
+            profile_length = n_grid
+            files_differ = len(set(np.round(file_steps, 9))) > 1
+            message = ("%s Every variance and mean profile is resampled onto one grid of %.7g 1/Å (%s), from 0 to "
+                       "%.4f 1/Å (%d channels), keeping its integral over q. Steps per file:\n"
+                       %("Reciprocal pixel sizes differ between the loaded files." if files_differ
+                         else "The files' reciprocal pixel size differs from the declared q_step.",
+                         grid_step, "declared q_step" if q_step is not None else "the coarsest step",
+                         (n_grid - 1) * grid_step, n_grid)
+                       + "\n".join("%.7g 1/Å  %s"%(step, path) for path, step in steps))
+            if files_differ:
+                warnings.warn(message)
+            else:
+                print(message)
+        self.q_grid_step = grid_step
+        self.file_q_steps = steps
 
-        self.pixel_size_inv_Ang = pixel_size_split[0][0]
+        # Clustering works in scan pixels, so scans whose real-space steps differ give areas of
+        # different sizes for the same settings: they are named here.
+        scan_steps = [(path, step) for paths, sub_steps in zip(loaded_data_path, scan_step_split)
+                      for path, step in zip(paths, sub_steps)]
+        ref_path, ref_scan = scan_steps[0]
+        def _same_scan_step(a, b):
+            return len(a) == len(b) and all(np.isclose(sa, sb, rtol=1e-6, atol=0.0) and ua == ub
+                                            for (sa, ua), (sb, ub) in zip(a, b))
+        differing = [(path, step) for path, step in scan_steps if not _same_scan_step(step, ref_scan)]
+        if differing:
+            warnings.warn("Scan steps differ between the loaded files, so the clustering settings (eps, min_sample, "
+                          "in scan pixels) cover different sizes in different files. Scan step of %s: %s. Files with "
+                          "a different scan step:\n"%(ref_path, _format_scan_step(ref_scan))
+                          + "\n".join("%s  %s"%(_format_scan_step(step), path) for path, step in differing))
+        self.scan_step_split = scan_step_split
+
+        self.pixel_size_inv_Ang = grid_step if self.q_resampled else pixel_size_split[0][0]
         self.selection_seed = selection_seed
         self.base_dir = base_dir
         self.subfolders = subfolders
@@ -2025,6 +2087,7 @@ class radial_profile_analysis():
         self.mask_num_pixel = {}
         self.num_areas = {}
         self.failed_outlines = []
+        self.cluster_settings_per_scan = []
         for s in range(len(self.subfolders)):
             if self.simult_edx and self.edx_range_flag:    
                 for i in range(self.num_comp):
@@ -2080,9 +2143,12 @@ class radial_profile_analysis():
                 
                 if diff_size:
                     min_size = np.min(size_list)
-                    self.effective_small_area(data_key=data_key, threshold_map="NMF", eps=eps, min_sample=int(min_sample*size/min_size), visual_result=False)
+                    min_sample_used = int(min_sample*size/min_size)
                 else:
-                    self.effective_small_area(data_key=data_key, threshold_map="NMF", eps=eps, min_sample=min_sample, visual_result=False)
+                    min_sample_used = min_sample
+                self.effective_small_area(data_key=data_key, threshold_map="NMF", eps=eps, min_sample=min_sample_used, visual_result=False)
+                self.cluster_settings_per_scan.append({"file": os.path.basename(adr), "eps": eps, "min_sample": min_sample_used,
+                                                       "scan_step": _format_scan_step(self.scan_step_split[i][j])})
                     
                 # the per-area patterns are summed below over each area's outline pixels, the same
                 # pixels as its profile and EDX, so the 4D data is loaded here rather than there
@@ -3634,7 +3700,10 @@ class radial_profile_analysis():
                 edx_info = ""
                 if self.simult_edx:
                     edx_info = f" (EDX: `{os.path.basename(self.loaded_edx_path[i][j])}`)"
-                report.append(f"- Sample {j+1}: `{os.path.basename(fpath)}`{edx_info}")
+                step_info = ""
+                if hasattr(self, 'pixel_size_split') and hasattr(self, 'scan_step_split'):
+                    step_info = f" (q step {self.pixel_size_split[i][j]:.7g} 1/Å, scan step {_format_scan_step(self.scan_step_split[i][j])})"
+                report.append(f"- Sample {j+1}: `{os.path.basename(fpath)}`{step_info}{edx_info}")
         report.append("")
         
         if hasattr(self, 'crop') and self.crop:
@@ -3646,6 +3715,8 @@ class radial_profile_analysis():
             report.append("## 4. Reciprocal Space Settings")
             report.append(f"- **Scattering Vector Range**: `[{self.from_unit:.4f}, {self.to_unit:.4f}] 1/Å` (Indices: `[{self.from_ind}, {self.to_ind}]`)")
             report.append(f"- **Reciprocal Pixel Size**: `{self.pixel_size_inv_Ang:.6f} 1/Å`")
+            if getattr(self, 'q_resampled', False):
+                report.append(f"- **Common q-Grid**: the files' steps differ (or a step was declared), so every profile was resampled onto `{self.q_grid_step:.7g} 1/Å` per channel, `{self.profile_length}` channels, keeping each profile's integral over q")
             if getattr(self, 'peak_all', None) is not None:
                 windows = ", ".join([f"{p-self.peak_half_width:.4f}~{p+self.peak_half_width:.4f}" for p in self.peak_all])
                 report.append(f"- **High-Variance Windows (1/Å, found on all subfolders together, {self.peak_profile_type} profiles)**: {windows if windows else 'none found'}")
@@ -3708,6 +3779,10 @@ class radial_profile_analysis():
             report.append(f"- **Parameters**: `eps={self.clustering_params.get('eps')}`, `min_sample={self.clustering_params.get('min_sample')}`")
             report.append(f"- **Thresholding Map**: `{self.clustering_params.get('threshold_map')}`")
             report.append(f"- **Selected Dataset**: `{os.path.basename(self.selected_data_path)}`")
+            if getattr(self, 'cluster_settings_per_scan', None):
+                report.append("- **Clustering Settings per Scan** (in scan pixels):")
+                for entry in self.cluster_settings_per_scan:
+                    report.append(f"  - `{entry['file']}`: eps={entry['eps']}, min_sample={entry['min_sample']}, scan step {entry['scan_step']}")
             if hasattr(self, 'clustered_lv') and self.clustered_lv:
                 report.append("- **Clusters Found by Loading Vector**:")
                 for lv, clustered_map in enumerate(self.clustered_lv):

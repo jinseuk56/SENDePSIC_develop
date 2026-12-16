@@ -8,6 +8,31 @@ import py4DSTEM
 from shapely.geometry import Point, LineString, Polygon
 import shapely
 
+def resample_profiles(data, step, new_step, n_new):
+    """Resample profiles along the last axis onto a new q-grid, keeping their integral over q.
+
+    Sample i of a profile is taken as the average over the bin [(i - 1/2) step, (i + 1/2) step),
+    as for an azimuthal average at q = i * step. The new profile has n_new bins of width
+    new_step centred at j * new_step; each new value is the average of the old profile over
+    the part of the new bin that the old bins cover. Choose n_new so that the new bins stay
+    inside the old range, (n_new - 1/2) new_step <= (n_old - 1/2) step."""
+    data = np.asarray(data)
+    n_old = data.shape[-1]
+    old_edges = (np.arange(n_old + 1) - 0.5) * step
+    new_edges = np.clip((np.arange(n_new + 1) - 0.5) * new_step, old_edges[0], old_edges[-1])
+    # integral of the old profile from its lower edge up to each old edge
+    cumulative = np.concatenate([np.zeros(data.shape[:-1] + (1,)),
+                                 np.cumsum(data.astype(np.float64) * step, axis=-1)], axis=-1)
+    k = np.clip(np.searchsorted(old_edges, new_edges, side="right") - 1, 0, n_old - 1)
+    t = (new_edges - old_edges[k]) / step
+    at_edges = cumulative[..., k] * (1.0 - t) + cumulative[..., k + 1] * t
+    widths = np.diff(new_edges)
+    if np.any(widths <= 0):
+        raise ValueError("The new q-grid reaches beyond the profile: reduce n_new.")
+    out = np.diff(at_edges, axis=-1) / widths
+    return out.astype(data.dtype) if np.issubdtype(data.dtype, np.floating) else out
+
+
 def rebin_scan_to_256(signal):
     """Bring a scan wider than 256 pixels down to 256 pixels by summing square blocks of
     scan pixels (512 -> 256 sums 2 x 2 blocks). A scan 256 pixels wide or narrower is
