@@ -2084,6 +2084,7 @@ class radial_profile_analysis():
         self.dp_storage = {}
         self.dp_num_pixel = {}
         self.dp_mask_pixel = {}
+        self.dp_source = {}
         self.mask_num_pixel = {}
         self.num_areas = {}
         self.failed_outlines = []
@@ -2111,6 +2112,9 @@ class radial_profile_analysis():
                 # pixels summed into each saved pattern (its outline) and the area's mask pixels
                 self.dp_num_pixel['sub_index_%d_LV%d'%(s+1, i+1)] = []
                 self.dp_mask_pixel['sub_index_%d_LV%d'%(s+1, i+1)] = []
+                # per pattern: the scan's datetime, the file's position in the subfolder and the
+                # area's position in that file's area list (pos_lv_pixel_split), to map results back
+                self.dp_source['sub_index_%d_LV%d'%(s+1, i+1)] = []
                 self.mask_num_pixel['sub_index_%d_LV%d'%(s+1, i+1)] = 0
                 self.num_areas['sub_index_%d_LV%d'%(s+1, i+1)] = 0
 
@@ -2244,6 +2248,8 @@ class radial_profile_analysis():
                                 self.dp_storage['sub_index_%d_LV%d'%(i+1, lv+1)].append(pattern[crop_ind[0]:crop_ind[1], crop_ind[2]:crop_ind[3]].copy())
                                 self.dp_num_pixel['sub_index_%d_LV%d'%(i+1, lv+1)].append(len(inside_points))
                                 self.dp_mask_pixel['sub_index_%d_LV%d'%(i+1, lv+1)].append(n_mask)
+                                self.dp_source['sub_index_%d_LV%d'%(i+1, lv+1)].append(
+                                    (data_key, j, len(self.data_pos_pixel['sub_index_%d_LV%d'%(i+1, lv+1)])))
                                 del pattern
                             # Store as numpy array (not .tolist()) to avoid ~5x Python object overhead
                             self.data_pos_pixel['sub_index_%d_LV%d'%(i+1, lv+1)].append(inside_points)
