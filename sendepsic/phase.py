@@ -12,6 +12,16 @@ import py4DSTEM
 from .utils import (
     profile_peak, simul_xrd_peak, mmad_score
 )
+from .runrecord import new_run_dir, RunRecord, recorded
+
+
+def read_profile_counts(signal):
+    """(number of samples, number of components) of a saved profile file: from the metadata fields
+    Signal.num_sub and Signal.num_comp, or, for older files, from the first axis's name and units."""
+    md = signal.metadata
+    if md.has_item("Signal.num_sub") and md.has_item("Signal.num_comp"):
+        return int(md.Signal.num_sub), int(md.Signal.num_comp)
+    return int(signal.axes_manager[0].name), int(signal.axes_manager[0].units)
 
 def _best_param_index(diffs_sub):
     """Index of the parameter set with the largest mean score gap.
@@ -36,9 +46,20 @@ def steps_by_significant_figures(step, sig_figs):
 
 class phase_analysis:
 
-    def __init__(self):
+    def __init__(self, output_dir=None):
+        """output_dir: this run's outputs and run record go into <output_dir>/<timestamp>/; None uses
+        the working folder."""
+        import time
         self._default_figure_save_path = None
         self.global_save = False
+        self.formatted = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+        self.run_dir = new_run_dir(output_dir, self.formatted)
+        self.run_record = RunRecord(self.run_dir, "phase_analysis", self.formatted)
+        print("run folder (outputs and run_record.json):", self.run_dir)
+
+    def run_path(self, name):
+        """Path of an output file in this run's folder."""
+        return os.path.join(self.run_dir, name)
 
     def set_figure_save_path(self, path=None, global_save=False):
         """Set a default base path for saving all figures.
@@ -106,7 +127,7 @@ class phase_analysis:
         self.experimental_cols = [f'LV{i}' for i in range(1, self.num_comp+1)]
 
     def profile_comparison(self, profile_k_step, max_num_peaks=3, ylim=None, line_color=None, show_legend=True, save_path=None):
-        base_dir = self._default_figure_save_path if self._default_figure_save_path is not None else (os.getcwd() if self.global_save else None)
+        base_dir = self._default_figure_save_path if self._default_figure_save_path is not None else (getattr(self, 'run_dir', None) or os.getcwd() if self.global_save else None)
         _eff_save = save_path if save_path is not None else (os.path.join(base_dir, 'profile_comparison') if base_dir is not None else None)
         k_range = []
         for i in range(self.crop[0], self.crop[1], 1):
@@ -158,7 +179,7 @@ class phase_analysis:
 
 
     def simple_comparsion(self, cif_adr, profile_k_step, max_num_peaks, xrd_k_step, broadening, xrd_peak_prominence, ylim=None, save_path=None):
-        base_dir = self._default_figure_save_path if self._default_figure_save_path is not None else (os.getcwd() if self.global_save else None)
+        base_dir = self._default_figure_save_path if self._default_figure_save_path is not None else (getattr(self, 'run_dir', None) or os.getcwd() if self.global_save else None)
         _eff_save = save_path if save_path is not None else (os.path.join(base_dir, 'simple_comparsion') if base_dir is not None else None)
         k_range = []
         for i in range(self.crop[0], self.crop[1], 1):
@@ -712,7 +733,7 @@ class phase_analysis:
         Same-component neighbors are reported apart, as the diagonal share."""
         if prox_neighbors > max_neighbors:
             raise ValueError("prox_neighbors (%d) cannot exceed max_neighbors (%d)" % (prox_neighbors, max_neighbors))
-        base_dir = self._default_figure_save_path if self._default_figure_save_path is not None else (os.getcwd() if self.global_save else None)
+        base_dir = self._default_figure_save_path if self._default_figure_save_path is not None else (getattr(self, 'run_dir', None) or os.getcwd() if self.global_save else None)
         _eff_save = save_path if save_path is not None else (os.path.join(base_dir, 'closest_neighbor_analysis') if base_dir is not None else None)
         self.df_summary['ID'] = range(len(self.df_summary))
         
@@ -872,7 +893,7 @@ class phase_analysis:
 
     # Updated to accept a 'title' parameter
     def _plot_heatmap(self, df, cbar_label, xlabel, ylabel, cmap, title="", is_percentage=False, save_path=None):
-        base_dir = self._default_figure_save_path if self._default_figure_save_path is not None else (os.getcwd() if self.global_save else None)
+        base_dir = self._default_figure_save_path if self._default_figure_save_path is not None else (getattr(self, 'run_dir', None) or os.getcwd() if self.global_save else None)
         _eff_save = save_path if save_path is not None else (os.path.join(base_dir, '_plot_heatmap') if base_dir is not None else None)
         fig, ax = plt.subplots(figsize=(5, 4), dpi=100)
         im = ax.imshow(df, cmap=cmap)
@@ -912,6 +933,8 @@ class phase_analysis:
         report.append("# Phase Analysis Summary Report\n")
         
         report.append("## 1. Configuration")
+        if getattr(self, "run_dir", None):
+            report.append(f"- **Run Folder** (outputs and run_record.json): `{self.run_dir}`")
         report.append(f"- **Target Structures (CIF Library)**: {self.target_structures}")
         report.append(f"- **Profile Shape**: {self.profile.shape}")
         report.append(f"- **Crop Window**: `{self.crop}` (indices: `{self.crop[0]}~{self.crop[1]}`)")
@@ -1236,3 +1259,9 @@ class phase_analysis:
         with open(filepath, 'wb') as f:
             pickle.dump(self, f)
         print(f"Object state successfully saved to {filepath}")
+
+
+# Steps whose settings go into the run record.
+for _name in ("phase_matching_initialization", "MMAD_matching", "best_match_diff", "best_match_frequency",
+              "best_match_median", "neighbor_phase_initialization", "closest_neighbor_analysis"):
+    setattr(phase_analysis, _name, recorded(getattr(phase_analysis, _name)))
