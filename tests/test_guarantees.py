@@ -77,6 +77,16 @@ def check_scorecard(tmp):
         assert status[("The weak-pattern check finds the vacuum", "fit > 0.45", nmf_input)] == "holds", nmf_input
         assert status[("Doubling one sample's counts leaves the weak-pattern flags", "fit > 0.45", nmf_input)] == "holds"
         assert ("The weak-pattern check finds the vacuum", "noise > 0.1", nmf_input) in status
+    # the joint-fit guarantees: outputs name their fit, runs from different fits are not combined, and a planted
+    # difference between samples is found (none where none is planted) under every rule and input; how far adding
+    # a sample moves the others is scored per rule and input, whatever it gives
+    assert status[("Every output names the fit that made it", "-", "rescaled 0-1")] == "holds"
+    assert status[("Runs from different fits are not combined", "-", "rescaled 0-1")] == "holds"
+    for rule in guarantees.RULES:
+        for nmf_input in ("rescaled 0-1", "raw intensity"):
+            assert status[("A planted difference between samples is found, and none where none is planted", rule,
+                           nmf_input)] == "holds", (rule, nmf_input)
+            assert ("Adding a sample to the fit leaves the others' fractions", rule, nmf_input) in status
     assert set(status.values()) <= {"holds", "known failure", "skipped"}, status
     for name in ("guarantee_scorecard.csv", "guarantee_scorecard.md", "share_threshold_scan.csv"):
         assert os.path.exists(os.path.join(tmp, "card", name))
