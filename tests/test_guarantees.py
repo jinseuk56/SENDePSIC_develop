@@ -4,6 +4,8 @@ Run with:  python tests/test_guarantees.py
 The scorecard's known failures are reported, not failed: this script fails only if a guarantee
 that holds today stops holding, or the scorecard cannot be made.
 """
+import contextlib
+import io
 import os
 import sys
 import shutil
@@ -26,7 +28,6 @@ def check_generator(tmp):
     q = np.arange(guarantees.LENGTH) * guarantees.STEP
     maps = synthetic.write_sample(os.path.join(tmp, "gen"), "s", ["20260101_000001"], {"A": 0.5}, {"A": 4.0}, q)
     from sendepsic.radial_profile import radial_profile_analysis
-    import contextlib, io
     with contextlib.redirect_stdout(io.StringIO()):
         run = radial_profile_analysis(os.path.join(tmp, "gen"), ["s"], guarantees.LENGTH, 10, None, [], [], verbose=False,
                                       output_dir=os.path.join(tmp, "runs"))
@@ -37,17 +38,41 @@ def check_generator(tmp):
     assert data[a_pixels][:, k].mean() > 5 * data[~a_pixels][:, k].mean()
     assert np.isclose(run.pixel_size_inv_Ang, guarantees.STEP)
 
+    # overlap and vacuum regions: an overlap pixel shows both phases' first rings, a vacuum pixel is dim
+    frac = {"A": 0.3, "A+B": 0.3, "vacuum": 0.2}
+    maps = synthetic.write_sample(os.path.join(tmp, "gen2"), "s", ["20260101_000002"], frac, guarantees.PHASES, q,
+                                  mixtures=guarantees.MIXTURES)
+    labels = maps["20260101_000002"]
+    for name, f in frac.items():
+        assert abs((labels == name).mean() - f) < 1e-3, name
+    with contextlib.redirect_stdout(io.StringIO()):
+        run = radial_profile_analysis(os.path.join(tmp, "gen2"), ["s"], guarantees.LENGTH, 10, None, [], [], verbose=False,
+                                      output_dir=os.path.join(tmp, "runs"))
+    var, mean = run.radial_var_split[0][0].data, run.radial_avg_split[0][0].data
+    ka, kb = int(round(0.25 / guarantees.STEP)), int(round(0.2 / guarantees.STEP))
+    overlap, vacuum = labels == "A+B", labels == "vacuum"
+    assert var[overlap][:, ka].mean() > 3 * var[vacuum][:, ka].mean() and var[overlap][:, kb].mean() > 3 * var[labels == "A"][:, kb].mean()
+    assert mean[vacuum].sum(axis=-1).max() < 0.5 * mean[~vacuum].sum(axis=-1).min()
+
 
 def check_scorecard(tmp):
     card = guarantees.run_guarantees(os.path.join(tmp, "card"))
-    status = dict(zip(card["guarantee"], card["status"]))
-    print(card[["guarantee", "status", "measured"]].to_string(index=False))
-    assert status["Same seed, same output"] == "holds"
-    assert status["Scan order does not matter"] == "holds"
-    assert status["Refits over seeds and scan subsets cover the planted fractions"] == "skipped"
-    assert status["A 2% calibration error is detected and corrected"] == "skipped"
+    print(card[["guarantee", "mask_rule", "nmf_input", "status", "measured"]].to_string(index=False))
+    status = {(r.guarantee, r.mask_rule, r.nmf_input): r.status for r in card.itertuples()}
+    for rule in guarantees.RULES:
+        assert status[("Same seed, same output", rule, "rescaled 0-1")] == "holds", rule
+        assert status[("Scan order does not matter", rule, "rescaled 0-1")] == "holds", rule
+        for nmf_input in ("rescaled 0-1", "raw intensity"):
+            for name in ("Planted fractions are recovered", "Doubling one sample's intensity leaves its fractions",
+                         "The scan-to-scan interval covers the planted fraction"):
+                assert (name, rule, nmf_input) in status, (name, rule, nmf_input)
+    # what holds today for the two new rules: neither moves when one sample's intensity doubles
+    for rule in ("share", "assign"):
+        for nmf_input in ("rescaled 0-1", "raw intensity"):
+            assert status[("Doubling one sample's intensity leaves its fractions", rule, nmf_input)] == "holds", (rule, nmf_input)
+    assert status[("A 2% calibration error is detected and corrected", "-", "-")] == "skipped"
     assert set(status.values()) <= {"holds", "known failure", "skipped"}, status
-    for name in ("guarantee_scorecard.csv", "guarantee_scorecard.md"):
+    for name in ("guarantee_scorecard.csv", "guarantee_scorecard.md", "share_threshold_scan.csv"):
         assert os.path.exists(os.path.join(tmp, "card", name))
 
 
