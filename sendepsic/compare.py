@@ -11,8 +11,8 @@ within that fit (the fit is not repeated over seeds or scan subsets). This modul
   bootstrap can draw only 10 different resamples, so its interval comes out too narrow.
 - sample_contrasts: the difference between two samples' mean fractions, per component, with a
   Welch t interval from the two samples' scan-to-scan spreads.
-- combine_runs: joins the per-scan tables of several runs only when they come from the same fit,
-  mask rule and weak-pattern check.
+- combine_runs: joins the per-scan (or label) tables of several runs only when they come from the
+  same fit, mask rule, weak-pattern check and CIF library.
 - main_ring / component_name: a component named by the strongest peak of its loading vector.
 """
 import hashlib
@@ -135,15 +135,16 @@ def _run_info(run_dir, table):
                 samples=list(samples),
                 mask_rules=sorted(table["mask_rule"].astype(str).unique()) if "mask_rule" in table.columns else ["unknown"],
                 weak_checks=sorted(table["weak_check"].astype(str).unique()) if "weak_check" in table.columns else ["unknown"],
+                cif_libraries=sorted(table["cif_library"].dropna().astype(str).unique()) if "cif_library" in table.columns else [],
                 git_commit=record.get("environment", {}).get("git_commit"))
 
 
 def combine_runs(run_dirs, table="per_scan_table.csv", allow_mixed=False, reason=None, save_to=None):
     """Join one table (per_scan_table.csv by default) from several run folders.
 
-    The tables are joined only when every row comes from the same fit (fit ID), the same mask rule
-    and the same weak-pattern check; otherwise a ValueError names what differs and the samples in
-    each fit. Components of different fits are different components, and a sample's fractions change
+    The tables are joined only when every row comes from the same fit (fit ID), the same mask rule,
+    the same weak-pattern check and, for phase-label tables, the same CIF library; otherwise a
+    ValueError names what differs and the samples in each fit. Components of different fits are different components, and a sample's fractions change
     when other samples join its fit, so tables from different fits do not compare.
     allow_mixed=True joins them anyway (with a warning); each row keeps its run and fit ID, and the
     returned table's attrs["combine_record"] says they were mixed, why (reason) and what differed.
@@ -169,7 +170,8 @@ def combine_runs(run_dirs, table="per_scan_table.csv", allow_mixed=False, reason
         problems.append("different fits: " + "; ".join("%s: fit %s of %s" % (os.path.basename(os.path.normpath(i["run"])),
                                                                              "/".join(i["fit_ids"]) or "unknown",
                                                                              ", ".join(i["samples"])) for i in infos))
-    for field, label in (("mask_rules", "mask rules"), ("weak_checks", "weak-pattern checks")):
+    for field, label in (("mask_rules", "mask rules"), ("weak_checks", "weak-pattern checks"),
+                         ("cif_libraries", "CIF libraries")):
         values = sorted(set(x for i in infos for x in i[field]))
         if len(values) > 1:
             problems.append("different %s: %s" % (label, "; ".join("%s: %s" % (os.path.basename(os.path.normpath(i["run"])),
@@ -182,7 +184,7 @@ def combine_runs(run_dirs, table="per_scan_table.csv", allow_mixed=False, reason
         warnings.warn("The runs were made with different package versions (git commits %s)." % ", ".join(commits))
 
     combined = pd.concat(frames, ignore_index=True)
-    key = [c for c in ("fit_id", "mask_rule", "sample", "scan", "component") if c in combined.columns]
+    key = [c for c in ("fit_id", "mask_rule", "cif_library", "sample", "scan", "component") if c in combined.columns]
     repeated = combined.duplicated(subset=key) if key else pd.Series(False, index=combined.index)
     combined = combined[~repeated].reset_index(drop=True)
     if problems:
