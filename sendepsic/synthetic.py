@@ -2,8 +2,10 @@
 
 Each planted phase is a simple cubic lattice (one atom per cell), whose rings sit at
 |g| = sqrt(h^2 + k^2 + l^2) / a. A scan is divided into blob-like regions with exactly the
-planted area fractions: each phase's pixels show its rings, the remaining pixels ("none") a
-broad diffuse hump only. The files are written in the layout the loader reads:
+planted area fractions: each phase's pixels show its rings on a broad diffuse hump, the remaining
+pixels ("none") the hump only. Two more kinds of region can be planted: a mixture, where phases
+overlap along the beam (each phase's rings at its weight), and "vacuum", a low-count region with a
+faint hump. The files are written in the layout the loader reads:
 <root>/<subfolder>/<datetime>/<datetime>_azimuthal_var.hspy, _azimuthal_mean.hspy and
 _azimuthal_data_centre.png, with the q step and scan step in the axes. Matching CIF files
 can be written too, so phase matching sees the same lattices.
@@ -49,24 +51,35 @@ def label_map(shape, fractions, rng, smooth=2.5):
     return labels.reshape(shape)
 
 
-def write_scan(folder, datetime, labels, phases, q, scale=1.0, noise=0.02, rng=None, scan_step=6.25):
-    """Write one planted scan. phases: {name: lattice parameter a}; scale multiplies the intensity
-    (thickness or dose). noise is the Gaussian noise SD as a fraction of the brightest profile at
-    scale 1; it grows with the square root of the scale, as counting noise does, so a brighter scan
-    is relatively less noisy."""
+VACUUM_LEVEL = 0.05   # a vacuum pixel's hump and baseline, relative to the other pixels'
+
+
+def write_scan(folder, datetime, labels, phases, q, scale=1.0, noise=0.02, rng=None, scan_step=6.25, mixtures=None):
+    """Write one planted scan. phases: {name: lattice parameter a}; mixtures: {label: {phase: weight}}
+    for regions where phases overlap along the beam; the label "vacuum" plants a low-count region.
+    scale multiplies the intensity (thickness or dose). noise is the Gaussian noise SD as a fraction
+    of the brightest profile at scale 1; it grows with the square root of the scale, as counting noise
+    does, so a brighter scan is relatively less noisy."""
     import hyperspy.api as hs
     import matplotlib.pyplot as plt
     rng = rng or np.random.default_rng()
     os.makedirs(folder, exist_ok=True)
     profiles = {name: phase_profile(q, a) for name, a in phases.items()}
     profiles["none"] = np.zeros_like(q)
+    for name, weights in (mixtures or {}).items():
+        profiles[name] = sum(w * phase_profile(q, phases[ph]) for ph, w in weights.items())
     diffuse = diffuse_profile(q)
+    unknown = set(np.unique(labels)) - set(profiles) - {"vacuum"}
+    if unknown:
+        raise ValueError("labels without a profile: %s" % sorted(unknown))
     data = np.empty(labels.shape + (len(q),), dtype=np.float32)
     for name, prof in profiles.items():
         data[labels == name] = prof + diffuse
+    data[labels == "vacuum"] = VACUUM_LEVEL * diffuse
     peak = float(data.max())
     data = (scale * data + noise * peak * np.sqrt(scale) * rng.normal(size=data.shape)).clip(min=0)
-    for kind, values in (("var", data), ("mean", 2.0 * data + scale * 0.1)):
+    level = np.where(labels == "vacuum", VACUUM_LEVEL, 1.0)[..., None]
+    for kind, values in (("var", data), ("mean", 2.0 * data + scale * 0.1 * level)):
         sig = hs.signals.Signal1D(values.astype(np.float32))
         sig.axes_manager[-1].scale = float(q[1] - q[0])
         sig.axes_manager[-1].units = "1/Å"
@@ -76,14 +89,18 @@ def write_scan(folder, datetime, labels, phases, q, scale=1.0, noise=0.02, rng=N
     plt.imsave(os.path.join(folder, "%s_azimuthal_data_centre.png" % datetime), np.zeros((4, 4)))
 
 
-def write_sample(root, subfolder, datetimes, fractions, phases, q, scale=1.0, shape=(32, 32), seed=0):
-    """Write the scans of one sample, each with the same planted fractions in a different layout.
+def write_sample(root, subfolder, datetimes, fractions, phases, q, scale=1.0, shape=(32, 32), seed=0, mixtures=None):
+    """Write the scans of one sample, each in a different layout. fractions: one {label: fraction}
+    for every scan, or a list with one per scan (scans of a sample differ, as real ones do).
     Returns {datetime: label map}."""
     rng = np.random.default_rng(seed)
+    per_scan = fractions if isinstance(fractions, (list, tuple)) else [fractions] * len(datetimes)
+    if len(per_scan) != len(datetimes):
+        raise ValueError("%d fraction sets for %d scans" % (len(per_scan), len(datetimes)))
     maps = {}
-    for dt in datetimes:
-        labels = label_map(shape, fractions, rng)
-        write_scan(os.path.join(root, subfolder, dt), dt, labels, phases, q, scale=scale, rng=rng)
+    for dt, frac in zip(datetimes, per_scan):
+        labels = label_map(shape, frac, rng)
+        write_scan(os.path.join(root, subfolder, dt), dt, labels, phases, q, scale=scale, rng=rng, mixtures=mixtures)
         maps[dt] = labels
     return maps
 
