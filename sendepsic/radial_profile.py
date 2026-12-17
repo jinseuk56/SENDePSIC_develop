@@ -33,7 +33,8 @@ from .utils import (
 )
 from .feature_extract import feature_extract
 from .runrecord import new_run_dir, RunRecord, recorded
-from .masks import RULES as MASK_RULES, component_masks, describe_rule
+from .reference import read_au_references, reference_spread, match_reference
+from .masks import RULES as MASK_RULES, component_masks, describe_rule, weak_pattern_values as _weak_measure_values
 
 
 def _format_scan_step(step):
@@ -50,9 +51,19 @@ class radial_profile_analysis():
     def __init__(self, base_dir, subfolders, profile_length, num_load, final_dir=None,
                  include_key=None, exclude_key=None, simult_edx=False, rebin_256=False, roll_axis=True, 
                  verbose=True, zernike=False, use_gpu=False, boundary_method="custom", fill_method="shapely", concave_ratio=0.2,
-                 selection_seed=None, q_step=None, output_dir=None, edx_energy_axis=(-0.2, 0.01)):
+                 selection_seed=None, q_step=None, output_dir=None, edx_energy_axis=(-0.2, 0.01),
+                 au_reference=None, au_tolerance=0.005, au_correct=False):
         """q_step: the step (1/Å per channel) of the common q-grid used when the files' steps
         differ. None takes the coarsest step among the files.
+        au_reference: the session's Au cross-grating calibration (see sendepsic.reference): a folder
+        (searched for the *_CL_*.json files the ePSIC processing writes), a .json file, a list of
+        them, or a dict {subfolder: any of these} when subfolders come from different sessions
+        (a subfolder left out has no reference). Each file's q step is matched to the nearest Au
+        scan and the match goes in the report and run record. None: no reference, nothing checked.
+        au_tolerance: relative difference from every Au scan above which a file is named in a
+        warning (0.005 = 0.5%).
+        au_correct: give such a file its nearest Au scan's step before anything else (the file's own
+        step is kept in the run record). False: only warn.
         output_dir: the run's outputs and run record go into <output_dir>/<timestamp>/; None uses
         the working folder.
         edx_energy_axis: (energy of channel 0 in keV, keV per channel) of the EDX spectra. The
@@ -309,6 +320,50 @@ class radial_profile_analysis():
             self.zernike_split = zernike_split
             self.zernike_sum_split = zernike_sum_split
             
+        # The Au cross-grating reference: which measured pixel size each file carries.
+        au_matches = [[None] * len(paths) for paths in loaded_data_path]
+        au_spreads = {}
+        if au_reference is not None:
+            if isinstance(au_reference, dict):
+                unknown = set(au_reference) - set(subfolders)
+                if unknown:
+                    raise ValueError("au_reference names subfolders that are not loaded: %s" % sorted(unknown))
+                per_sub = [au_reference.get(sub) for sub in subfolders]
+            else:
+                per_sub = [au_reference] * len(subfolders)
+            off = []
+            for i, sub in enumerate(subfolders):
+                if per_sub[i] is None:
+                    continue
+                refs = read_au_references(per_sub[i])
+                au_spreads[sub] = {("%g m" % length if length is not None else "unknown"): spread
+                                   for length, spread in reference_spread(refs).items()}
+                for j, path in enumerate(loaded_data_path[i]):
+                    step = float(pixel_size_split[i][j])
+                    ref, diff = match_reference(step, refs)
+                    outside = abs(diff) > au_tolerance
+                    corrected = bool(outside and au_correct)
+                    if corrected:
+                        for sig in (radial_var_split[i][j], radial_avg_split[i][j]):
+                            sig.axes_manager[-1].scale = ref["step"]
+                        pixel_size_split[i][j] = ref["step"]
+                    au_matches[i][j] = {"au_reference": ref["file"], "au_step": ref["step"],
+                                        "au_camera_length_m": ref["camera_length"], "q_step_in_file": step,
+                                        "au_difference": diff, "outside_tolerance": bool(outside),
+                                        "corrected": corrected}
+                    if outside:
+                        off.append("%+.2f%%  %s (nearest Au scan %s)" % (100 * diff, path, os.path.basename(ref["file"])))
+            if off:
+                warnings.warn("%d file(s) differ from every Au cross-grating scan of their session by more than %.2g%%; "
+                              "%s:\n" % (len(off), 100 * au_tolerance,
+                                          "their steps were replaced by the nearest Au scan's" if au_correct
+                                          else "pass au_correct=True to use the nearest Au scan's step")
+                              + "\n".join(off))
+        self.au_matches = au_matches
+        self.au_spreads = au_spreads
+        self.au_tolerance = au_tolerance if au_reference is not None else None
+        self.au_correct = bool(au_correct) if au_reference is not None else None
+
         # One q-grid for every file. When the files' reciprocal steps differ (or a q_step is
         # declared), every variance and mean profile is resampled onto one grid, keeping its
         # integral over q, so the same channel means the same q in every file.
@@ -411,9 +466,11 @@ class radial_profile_analysis():
         files = []
         for i, sub in enumerate(subfolders):
             for j, path in enumerate(loaded_data_path[i]):
-                files.append({"subfolder": sub, "file": path, "mean_file": loaded_data_mean_path[i][j],
-                              "edx_file": loaded_edx_path[i][j] if simult_edx else None,
-                              "q_step": pixel_size_split[i][j], "scan_step": scan_step_split[i][j]})
+                entry = {"subfolder": sub, "file": path, "mean_file": loaded_data_mean_path[i][j],
+                         "edx_file": loaded_edx_path[i][j] if simult_edx else None,
+                         "q_step": pixel_size_split[i][j], "scan_step": scan_step_split[i][j]}
+                entry.update(au_matches[i][j] or {"au_reference": None})
+                files.append(entry)
         self.edx_energy_axis = (float(edx_energy_axis[0]), float(edx_energy_axis[1]))
         self.run_record.set_inputs(base_dir=base_dir, subfolders=subfolders, final_dir=final_dir,
                                    edx_energy_axis_keV=list(self.edx_energy_axis),
@@ -422,7 +479,9 @@ class radial_profile_analysis():
                                    selection_seed=selection_seed, q_step_declared=q_step, q_grid_step=self.q_grid_step,
                                    q_resampled=self.q_resampled, rebin_256=rebin_256, simult_edx=simult_edx,
                                    roll_axis=roll_axis, zernike=zernike, boundary_method=boundary_method,
-                                   fill_method=fill_method, concave_ratio=concave_ratio, files=files)
+                                   fill_method=fill_method, concave_ratio=concave_ratio,
+                                   au_reference=au_reference, au_tolerance=self.au_tolerance, au_correct=self.au_correct,
+                                   au_spread_by_subfolder=au_spreads, files=files)
         print("run folder (outputs and run_record.json):", self.run_dir)
         print("data loaded.")
 
@@ -1040,12 +1099,27 @@ class radial_profile_analysis():
                     plt.show()            
 
 
-    def _scan_intensity_maps(self):
-        """Each loaded scan's intensity map: its mean profile summed over the analysis q-range, in the
-        data's own units (the quantity weak_floor is compared with)."""
-        lo, hi = self.range_ind[0], self.range_ind[1]
-        return [np.asarray(sig.data, dtype=float)[..., lo:hi].sum(axis=-1)
-                for sublist in self.radial_avg_split for sig in sublist]
+    def _weak_values(self, measure):
+        """One weak-pattern measure ("fit" or "noise", see sendepsic.masks) for every pixel of the current
+        fit, as a flat per-scan list (loading order) of (H, W) maps. Both are computed on the NMF input."""
+        if not hasattr(self, "run_SI") or getattr(self.run_SI, "coeffs_reshape", None) is None:
+            raise ValueError("No NMF fit yet: run NMF_decompose first.")
+        si = self.run_SI
+        values = _weak_measure_values(measure, si.dataset_flat, si.DR_coeffs, si.DR_comp_vectors)
+        maps, k = [], 0
+        for c in si.coeffs_reshape:
+            n = c.shape[0] * c.shape[1]
+            maps.append(values[k:k + n].reshape(c.shape[:2]))
+            k += n
+        return maps
+
+    def weak_pattern_maps(self, measure="fit"):
+        """Maps of a weak-pattern measure for every loaded scan, as [subfolder][scan], to choose a
+        weak_limit from (histogram them, or view them beside the scans). "fit": the part of each
+        pixel's profile the components leave unexplained; "noise": the profile's noise over its range.
+        Neither has units: scaling a pixel's intensity does not change them. Datasets whose per-pixel
+        counting noise differs spread differently, so look at each dataset's maps before choosing a limit."""
+        return self._split_by_scan(self._weak_values(measure))
 
     def _split_by_scan(self, per_scan):
         """A flat per-scan list (in loading order) as [subfolder][scan]."""
@@ -1056,19 +1130,21 @@ class radial_profile_analysis():
             k += n
         return out
 
-    def _component_masks(self, mask_rule="percentile", percentile_threshold=90, share_threshold=0.3, weak_floor=None):
+    def _component_masks(self, mask_rule="percentile", percentile_threshold=90, share_threshold=0.3,
+                         weak_measure=None, weak_limit=None):
         """Masks of every component in every loaded scan from the current NMF fit, under one rule
-        (sendepsic.masks.component_masks). Returns (masks per scan, weak-signal maps per scan, settings)."""
+        (sendepsic.masks.component_masks). Returns (masks per scan, weak-pattern maps per scan, settings)."""
         if not hasattr(self, "run_SI") or getattr(self.run_SI, "coeffs_reshape", None) is None:
             raise ValueError("No NMF fit yet: run NMF_decompose first.")
-        intensity = self._scan_intensity_maps() if weak_floor is not None else None
+        values = self._weak_values(weak_measure) if weak_measure is not None else None
         return component_masks(self.run_SI.coeffs_reshape, self.run_SI.DR_comp_vectors, rule=mask_rule,
                                percentile_threshold=percentile_threshold, share_threshold=share_threshold,
-                               weak_floor=weak_floor, intensity_maps=intensity, pooled_coeffs=self.run_SI.DR_coeffs)
+                               weak_measure=weak_measure, weak_limit=weak_limit, weak_values=values,
+                               pooled_coeffs=self.run_SI.DR_coeffs)
 
     def NMF_comparison(self, str_name=None, percentile_threshold=90, ref_variance=0.7, 
                        visual_title=True, title_font_size=10, axis_off=True, visual_individual=True, save_figure=False,
-                       mask_rule="percentile", share_threshold=0.3, weak_floor=None):
+                       mask_rule="percentile", share_threshold=0.3, weak_measure=None, weak_limit=None):
         """Component masks and the mean profiles inside them.
 
         mask_rule: which pixels count for a component (see sendepsic.masks):
@@ -1077,8 +1153,10 @@ class radial_profile_analysis():
           "share": the component's share of the pixel's signal is at least share_threshold (a pixel can
               count for several components; the fraction is the area where the component is present);
           "assign": each pixel to the component with the largest share (the area where it dominates).
-        weak_floor (share and assign only): pixels whose intensity (summed mean profile over the analysis
-          q-range) is below it are "weak signal" and count for no component; None: no weak-signal class."""
+        weak_measure, weak_limit: the weak-pattern check, the same under every rule (see sendepsic.masks and
+          weak_pattern_maps): "fit" (the part of the pixel's profile the components leave unexplained) or
+          "noise" (the profile's noise over its range), and the value above which a pixel is a weak pattern
+          and counts for no component. Neither measure has units. None (default): no check."""
         if self.global_save:
             save_figure = True
 
@@ -1087,7 +1165,8 @@ class radial_profile_analysis():
         else:
             _eff_save = None
 
-        masks, weak, mask_info = self._component_masks(mask_rule, percentile_threshold, share_threshold, weak_floor)
+        masks, weak, mask_info = self._component_masks(mask_rule, percentile_threshold, share_threshold,
+                                                       weak_measure, weak_limit)
         self.mask_rule = mask_rule
         self.mask_settings = mask_info
         self.weak_split = self._split_by_scan(weak)
@@ -3865,7 +3944,7 @@ class radial_profile_analysis():
     def per_scan_table(self, n_boot=2000, boot_seed=0, save=True):
         """One row per scan and component from the current masks (the rule NMF_comparison used): mask
         pixels, scan pixels, fraction of the scan, mean coefficient over the scan and inside the mask, the
-        mask rule and the scan's weak-signal pixels. Per sample (subfolder) and component: the mean fraction
+        mask rule and the scan's weak-pattern pixels. Per sample (subfolder) and component: the mean fraction
         over its scans, the scan-to-scan SD and a bootstrap 95% interval of the mean (scans resampled with
         replacement, seed boot_seed). Saved as CSV in the run folder."""
         if not hasattr(self, "thresh_coeff_split"):
@@ -3885,16 +3964,17 @@ class radial_profile_analysis():
         return table, summary
 
 
-    def mask_rule_comparison(self, rules=MASK_RULES, percentile_threshold=90, share_threshold=0.3, weak_floor=None,
-                             n_boot=2000, boot_seed=0, save=True):
+    def mask_rule_comparison(self, rules=MASK_RULES, percentile_threshold=90, share_threshold=0.3, weak_measure=None,
+                             weak_limit=None, n_boot=2000, boot_seed=0, save=True):
         """The per-scan table under each mask rule, side by side, from the current NMF fit. The masks in
-        use (from NMF_comparison) are not changed. weak_floor applies to the share and assign rules.
+        use (from NMF_comparison) are not changed. The weak-pattern check (weak_measure, weak_limit)
+        applies to every rule.
         Saved as mask_rule_comparison.csv (one row per rule, scan and component) and
         mask_rule_summary.csv (per rule, sample and component: mean, scan-to-scan SD, bootstrap 95%
         interval) in the run folder. Returns (table, summary)."""
         tables, settings = [], {}
         for rule in rules:
-            masks, weak, info = self._component_masks(rule, percentile_threshold, share_threshold, weak_floor)
+            masks, weak, info = self._component_masks(rule, percentile_threshold, share_threshold, weak_measure, weak_limit)
             by_lv = [self._split_by_scan([m[..., lv] for m in masks]) for lv in range(self.num_comp)]
             tables.append(self._scan_rows(by_lv, rule, self._split_by_scan(weak)))
             settings[rule] = info["description"]
@@ -3958,6 +4038,28 @@ class radial_profile_analysis():
         return sweep, plateau
 
 
+    def _au_report_lines(self):
+        """Report lines on the Au cross-grating reference: per subfolder, which Au scans the files match and how
+        closely, and the spread between the session's Au scans."""
+        matches = getattr(self, "au_matches", None)
+        if matches is None or all(m is None for sub in matches for m in sub):
+            return ["- **Au Reference**: none given; the files' q steps are used as they are"]
+        lines = [f"- **Au Reference** (tolerance {100 * self.au_tolerance:.2g}%, "
+                 f"{'files outside it corrected' if self.au_correct else 'files outside it only named'}):"]
+        for i, sub in enumerate(self.subfolders):
+            sub_matches = matches[i]
+            if all(m is None for m in sub_matches):
+                lines.append(f"  - `{sub}`: no Au reference")
+                continue
+            names = sorted({os.path.basename(m["au_reference"]) for m in sub_matches})
+            worst = max(abs(m["au_difference"]) for m in sub_matches)
+            n_off = sum(m["outside_tolerance"] for m in sub_matches)
+            spread = "; ".join(f"{length}: {'%.2f%%' % (100 * v['spread']) if v['spread'] is not None else 'one scan'} "
+                               f"between {v['scans']} Au scan(s)" for length, v in self.au_spreads.get(sub, {}).items())
+            lines.append(f"  - `{sub}`: {len(sub_matches)} file(s) match {', '.join(names)}; largest difference "
+                         f"{100 * worst:.3f}%; {n_off} outside the tolerance. Spread of the session's Au scans: {spread}")
+        return lines
+
     def summary_report(self):
         """Generates a comprehensive Markdown report summarizing the data processing and analysis results."""
         report = []
@@ -4005,6 +4107,7 @@ class radial_profile_analysis():
             report.append("## 4. Reciprocal Space Settings")
             report.append(f"- **Scattering Vector Range**: `[{self.from_unit:.4f}, {self.to_unit:.4f}] 1/Å` (Indices: `[{self.from_ind}, {self.to_ind}]`)")
             report.append(f"- **Reciprocal Pixel Size**: `{self.pixel_size_inv_Ang:.6f} 1/Å`")
+            report.extend(self._au_report_lines())
             if getattr(self, 'q_resampled', False):
                 report.append(f"- **Common q-Grid**: the files' steps differ (or a step was declared), so every profile was resampled onto `{self.q_grid_step:.7g} 1/Å` per channel, `{self.profile_length}` channels, keeping each profile's integral over q")
             if getattr(self, 'peak_all', None) is not None:
@@ -4045,7 +4148,7 @@ class radial_profile_analysis():
                                   "count for several components, so a row can add up to more than 100%.")
                 elif getattr(self, "mask_rule", "percentile") == "assign":
                     report.append("Each pixel is given to the component with the largest share of its signal: the area "
-                                  "where it dominates. A row adds up to 100% less the weak-signal pixels.")
+                                  "where it dominates. A row adds up to 100% less the weak-pattern pixels.")
                 if getattr(self, "percentile_threshold", None) is not None:
                     report.append(f"Each mask is the top {100 - self.percentile_threshold:g}% of its component's coefficients, pooled over "
                                   f"every loaded file, so each column averages {100 - self.percentile_threshold:g}% over the files by "

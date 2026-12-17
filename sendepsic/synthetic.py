@@ -5,11 +5,14 @@ Each planted phase is a simple cubic lattice (one atom per cell), whose rings si
 planted area fractions: each phase's pixels show its rings on a broad diffuse hump, the remaining
 pixels ("none") the hump only. Two more kinds of region can be planted: a mixture, where phases
 overlap along the beam (each phase's rings at its weight), and "vacuum", a low-count region with a
-faint hump. The files are written in the layout the loader reads:
+faint hump. A scan can be written with a wrong q step (a calibration error), and an Au
+cross-grating calibration file can be written in the form the ePSIC processing writes. The files are
+written in the layout the loader reads:
 <root>/<subfolder>/<datetime>/<datetime>_azimuthal_var.hspy, _azimuthal_mean.hspy and
 _azimuthal_data_centre.png, with the q step and scan step in the axes. Matching CIF files
 can be written too, so phase matching sees the same lattices.
 """
+import json
 import os
 
 import numpy as np
@@ -54,12 +57,14 @@ def label_map(shape, fractions, rng, smooth=2.5):
 VACUUM_LEVEL = 0.05   # a vacuum pixel's hump and baseline, relative to the other pixels'
 
 
-def write_scan(folder, datetime, labels, phases, q, scale=1.0, noise=0.02, rng=None, scan_step=6.25, mixtures=None):
+def write_scan(folder, datetime, labels, phases, q, scale=1.0, noise=0.02, rng=None, scan_step=6.25, mixtures=None,
+               file_step=None):
     """Write one planted scan. phases: {name: lattice parameter a}; mixtures: {label: {phase: weight}}
     for regions where phases overlap along the beam; the label "vacuum" plants a low-count region.
     scale multiplies the intensity (thickness or dose). noise is the Gaussian noise SD as a fraction
     of the brightest profile at scale 1; it grows with the square root of the scale, as counting noise
-    does, so a brighter scan is relatively less noisy."""
+    does, so a brighter scan is relatively less noisy. file_step: the q step written in the files when it
+    should differ from the true one (q[1] - q[0]), as in a wrongly calibrated scan."""
     import hyperspy.api as hs
     import matplotlib.pyplot as plt
     rng = rng or np.random.default_rng()
@@ -81,7 +86,7 @@ def write_scan(folder, datetime, labels, phases, q, scale=1.0, noise=0.02, rng=N
     level = np.where(labels == "vacuum", VACUUM_LEVEL, 1.0)[..., None]
     for kind, values in (("var", data), ("mean", 2.0 * data + scale * 0.1 * level)):
         sig = hs.signals.Signal1D(values.astype(np.float32))
-        sig.axes_manager[-1].scale = float(q[1] - q[0])
+        sig.axes_manager[-1].scale = float(q[1] - q[0]) if file_step is None else float(file_step)
         sig.axes_manager[-1].units = "1/Å"
         for ax in sig.axes_manager.navigation_axes:
             ax.scale, ax.units = scan_step, "nm"
@@ -103,6 +108,18 @@ def write_sample(root, subfolder, datetimes, fractions, phases, q, scale=1.0, sh
         write_scan(os.path.join(root, subfolder, dt), dt, labels, phases, q, scale=scale, rng=rng, mixtures=mixtures)
         maps[dt] = labels
     return maps
+
+
+def write_au_reference(folder, datetime, step, camera_length=0.2):
+    """An Au cross-grating calibration file as the ePSIC processing writes it:
+    <folder>/<datetime>/<datetime>_CL_<cm>cm.json with the reciprocal pixel size (1/Å) and the nominal
+    camera length (m). Returns its path."""
+    out = os.path.join(folder, datetime)
+    os.makedirs(out, exist_ok=True)
+    path = os.path.join(out, "%s_CL_%dcm.json" % (datetime, round(100 * camera_length)))
+    with open(path, "w") as f:
+        json.dump({"reciprocal_space_pix(1/A)": float(step), "nominal_camera_length(m)": float(camera_length)}, f)
+    return path
 
 
 def write_cubic_cif(path, a, element="Pb"):
