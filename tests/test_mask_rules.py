@@ -80,19 +80,22 @@ def check_share_is_scale_free(tmp):
 
 
 def check_assign_and_weak(tmp):
-    """Assign gives each pixel to one component; weak-signal pixels count for none; bad settings stop."""
+    """Assign gives each pixel to one component; weak-pattern pixels count for none; bad settings stop."""
     rng = np.random.default_rng(2)
     coeffs = [rng.random((8, 8, 3))]
-    coeffs[0][0, 0] = 0.0                                   # no reconstructed signal: weak
+    coeffs[0][0, 0] = 0.0                                   # no reconstructed signal: left out
     vectors = rng.random((3, 10))
-    intensity = [np.full((8, 8), 10.0)]
-    intensity[0][1, :] = 1.0                                # a dim row: weak below the floor
-    masks, weak, info = component_masks(coeffs, vectors, rule="assign", weak_floor=5.0, intensity_maps=intensity)
+    values = [np.full((8, 8), 0.1)]
+    values[0][1, :] = 0.9                                   # a row of poorly fitted patterns: weak above the limit
+    masks, weak, info = component_masks(coeffs, vectors, rule="assign", weak_measure="fit", weak_limit=0.5,
+                                        weak_values=values)
     m, w = masks[0], weak[0]
     assert w[0, 0] and w[1].all() and w.sum() == 1 + 8
     assert np.array_equal(m.sum(axis=-1), (~w).astype(int))
-    assert info["weak_floor"] == 5.0 and "weak signal" in info["description"]
-    for kwargs in (dict(rule="nearest"), dict(rule="share", share_threshold=0.0), dict(rule="share", weak_floor=5.0),
+    assert info["weak_measure"] == "fit" and info["weak_limit"] == 0.5 and "weak patterns" in info["description"]
+    for kwargs in (dict(rule="nearest"), dict(rule="share", share_threshold=0.0), dict(rule="share", weak_measure="fit"),
+                   dict(rule="share", weak_measure="fit", weak_limit=0.5), dict(rule="share", weak_limit=0.5),
+                   dict(rule="share", weak_measure="brightness", weak_limit=0.5, weak_values=values),
                    dict(rule="percentile", percentile_threshold=100)):
         try:
             component_masks(coeffs, vectors, **kwargs)
@@ -102,8 +105,8 @@ def check_assign_and_weak(tmp):
 
 
 def check_rules_on_planted_scans(tmp):
-    """On planted scans, share and assign with the weak-signal floor get every pixel outside the overlap regions
-    right and leave vacuum out; the percentile rule takes a fixed share of all pixels."""
+    """On planted scans, share and assign with the weak-pattern check get every pixel outside the overlap regions
+    right and leave vacuum out; the percentile rule takes a fixed share of the other pixels."""
     run, maps = planted_run(tmp)
     for rule in ("share", "assign"):
         m, _ = guarantees._measured(run, maps, rule)
@@ -126,19 +129,20 @@ def check_comparison_and_record(tmp):
     quiet(run.NMF_comparison, percentile_threshold=90, visual_individual=False)
     table, _ = quiet(run.per_scan_table, n_boot=100)
     before = [np.array(m) for lv in run.thresh_coeff_split for sub in lv for m in sub]
-    rules, summary = quiet(run.mask_rule_comparison, weak_floor=8.0, n_boot=100)
+    rules, summary = quiet(run.mask_rule_comparison, weak_measure="fit", weak_limit=0.45, n_boot=100)
     after = [np.array(m) for lv in run.thresh_coeff_split for sub in lv for m in sub]
     assert all(np.array_equal(a, b) for a, b in zip(before, after))
     n_scans = sum(len(p) for p in run.loaded_data_path)
     assert len(rules) == 3 * n_scans * run.num_comp and set(rules["mask_rule"]) == {"percentile", "share", "assign"}
-    pct = rules[rules["mask_rule"] == "percentile"].reset_index(drop=True)
+    plain, _ = quiet(run.mask_rule_comparison, n_boot=100, save=False)
+    pct = plain[plain["mask_rule"] == "percentile"].reset_index(drop=True)
     assert np.allclose(pct["fraction"], table["fraction"])
     assert (rules[rules["mask_rule"] == "assign"]["weak_pixels"] > 0).all()
     assert {"mask_rule", "sample", "component", "ci95_low"} <= set(summary.columns)
     for name in ("mask_rule_comparison.csv", "mask_rule_summary.csv"):
         assert os.path.exists(run.run_path(name)), name
 
-    quiet(run.NMF_comparison, visual_individual=False, mask_rule="assign", weak_floor=8.0)
+    quiet(run.NMF_comparison, visual_individual=False, mask_rule="assign", weak_measure="fit", weak_limit=0.45)
     table, _ = quiet(run.per_scan_table, n_boot=100)
     assert set(table["mask_rule"]) == {"assign"} and run.percentile_threshold is None
     assert "assign" in run.scan_table_settings["mask_rule"]
@@ -150,7 +154,8 @@ def check_comparison_and_record(tmp):
     assert "Mask Rule" in text and "dominates" in text
     record = json.load(open(run.run_path("run_record.json")))
     steps = [s for s in record["steps"] if s["step"] == "NMF_comparison"]
-    assert steps and steps[-1]["settings"]["mask_rule"] == "assign" and steps[-1]["settings"]["weak_floor"] == 8.0
+    assert steps and steps[-1]["settings"]["mask_rule"] == "assign" and steps[-1]["settings"]["weak_measure"] == "fit"
+    assert steps[-1]["settings"]["weak_limit"] == 0.45
     assert any(s["step"] == "mask_rule_comparison" for s in record["steps"])
 
 
