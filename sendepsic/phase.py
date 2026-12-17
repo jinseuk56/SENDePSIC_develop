@@ -13,6 +13,9 @@ from .utils import (
     profile_peak, simul_xrd_peak, mmad_score
 )
 from .runrecord import new_run_dir, RunRecord, recorded
+from .labels import (fit_peaks, first_place, own_reflections, is_lookalike, seen, label_text, cif_library_id,
+                     NO_PHASE, SIGNIFICANT)
+from .reference import read_au_references, match_reference, au_ring_width
 
 
 def read_profile_counts(signal):
@@ -22,6 +25,16 @@ def read_profile_counts(signal):
     if md.has_item("Signal.num_sub") and md.has_item("Signal.num_comp"):
         return int(md.Signal.num_sub), int(md.Signal.num_comp)
     return int(signal.axes_manager[0].name), int(signal.axes_manager[0].units)
+
+def read_profile_info(signal):
+    """What a saved profile file says about itself: num_sub, num_comp, sample_names (the radial run's
+    subfolders, or None) and fit_id (the NMF fit that made the profiles, or None for older files)."""
+    num_sub, num_comp = read_profile_counts(signal)
+    md = signal.metadata
+    names = str(md.Signal.subfolders).split(",") if md.has_item("Signal.subfolders") else None
+    fit_id = str(md.Signal.fit_id) if md.has_item("Signal.fit_id") else None
+    return {"num_sub": num_sub, "num_comp": num_comp, "sample_names": names, "fit_id": fit_id}
+
 
 def _best_param_index(diffs_sub):
     """Index of the parameter set with the largest mean score gap.
@@ -83,9 +96,13 @@ class phase_analysis:
         else:
             print("Default figure save path cleared. Figures will display in notebook.")
     def phase_matching_initialization(self, str_path, target_structures, profile, num_comp, num_sub=1, crop=None, color_rep=None,
-                                      crop_q=None, profile_step=None):
+                                      crop_q=None, profile_step=None, sample_names=None, fit_id=None):
         """crop: [start, end] in profile indices. crop_q: [start, end] in 1/Å instead, turned into
-        indices with profile_step, the step stored in the profile file (1/Å per index)."""
+        indices with profile_step, the step stored in the profile file (1/Å per index).
+        The candidate CIFs (those of target_structures) are one library: its ID, from the files' names and
+        contents, goes in the run record and in every label table. sample_names (one per sample, e.g. the
+        radial run's subfolders) and fit_id (the NMF fit that made the profiles) are carried into the label
+        tables; read_profile_info(signal) gives both from a profile file that recorded them."""
         self.profile_step = profile_step
         self.crop_q = crop_q
         if crop_q is not None:
@@ -112,6 +129,18 @@ class phase_analysis:
             self.crop = crop
         else:
             self.crop = [0, len(profile[0])]
+
+        # the candidate CIFs as one library, named by their contents
+        self.cif_files = [adr for adr in self.str_path if os.path.basename(adr).split('.')[0] in self.target_structures]
+        self.cif_library_id = cif_library_id(self.cif_files) if self.cif_files else None
+        if sample_names is not None and len(sample_names) != num_sub:
+            raise ValueError("sample_names has %d names for %d samples" % (len(sample_names), num_sub))
+        self.sample_names = list(sample_names) if sample_names is not None else ["SI%d" % (i + 1) for i in range(num_sub)]
+        self.fit_id = fit_id
+        self._simulated = {}
+        if getattr(self, "run_record", None) is not None and getattr(self, "_record_depth", 1) <= 1:
+            self.run_record.resolve(cif_library=self.cif_library_id, cif_files=[os.path.basename(a) for a in self.cif_files],
+                                    sample_names=self.sample_names, fit_id=fit_id)
 
         if color_rep != None:
             self.color_rep = color_rep
@@ -304,18 +333,24 @@ class phase_analysis:
                                                                 peak_prominence=profile_prominence, 
                                                                 max_num_peaks=max_num_peaks))
 
-                        # Simulate XRD data and find peak positions
-                        basenames = []
-                        xrd_peak_list = []
-                        simul_xrds = []
-                        for adr in self.str_path:
-                            basename, simul_xrd, xrd_peaks = simul_xrd_peak(adr=adr, 
-                                                                            k_range=k_xrd, 
-                                                                            broadening=broadening, 
-                                                                            peak_prominence=prominence_xrd)
-                            simul_xrds.append(simul_xrd)
-                            basenames.append(basename)
-                            xrd_peak_list.append(xrd_peaks)
+                        # Simulate XRD data and find peak positions (once per setting: every sample shares them)
+                        key = (scale, scale_xrd, broadening, prominence_xrd)
+                        if not hasattr(self, "_simulated"):
+                            self._simulated = {}
+                        if key not in self._simulated:
+                            basenames = []
+                            xrd_peak_list = []
+                            simul_xrds = []
+                            for adr in self.str_path:
+                                basename, simul_xrd, xrd_peaks = simul_xrd_peak(adr=adr, 
+                                                                                k_range=k_xrd, 
+                                                                                broadening=broadening, 
+                                                                                peak_prominence=prominence_xrd)
+                                simul_xrds.append(simul_xrd)
+                                basenames.append(basename)
+                                xrd_peak_list.append(xrd_peaks)
+                            self._simulated[key] = (basenames, simul_xrds, xrd_peak_list)
+                        basenames, simul_xrds, xrd_peak_list = self._simulated[key]
 
                         # Sort out the peak position data
                         table_data = {}
@@ -476,6 +511,197 @@ class phase_analysis:
                              "reflections_only_in_label": len(g), "seen": len(seen),
                              "seen_q": ", ".join("%.3f" % q for q in seen["reflection_q"])})
         return pd.DataFrame(rows)
+
+    def label_with_margins(self, ring_width=None, au_reference=None, calibration_uncertainty=0.005,
+                           position_error="fitted", width_factor=2.0, lookalike_tolerance=None, min_intensity=0.05,
+                           seen_prominence=0.01, max_seen_peaks=12, save=True):
+        """Labels that survive the measurement's own uncertainty (see sendepsic.labels for the rule), from
+        the settings MMAD_matching screened. Today's Diff, Frequency and Median rules are not changed.
+
+        ring_width: the instrument's ring width (1/Å, full width at half height). Or au_reference: the
+          session's Au cross-grating folder or CL json(s); the Au scan whose step is closest to the profile
+          step is measured (sendepsic.reference.au_ring_width). Neither: the "no crystalline phase" test
+          is not applied, and the table says so.
+        width_factor: a component with no peak narrower than this many ring widths (counting only peaks
+          that stand five times the profile's noise above their surroundings) gets "no crystalline phase".
+        calibration_uncertainty: how far (a fraction) the q-axis may be stretched; default 0.005, the Au
+          tolerance; set it to the session's Au spread where known (the radial run's report gives it).
+        position_error: "fitted" (each peak's error from the profile's noise), "half_bin", or a number (1/Å).
+        lookalike_tolerance: how close two reflections must be to count as one (default one profile bin).
+        min_intensity, seen_prominence, max_seen_peaks: the reflections the look-alike check uses (at least
+          this fraction of a structure's strongest in the crop) and the profile peaks that count as seen.
+        Saved as labels_with_margins.csv; returns the table."""
+        import io, contextlib
+        if not hasattr(self, "match_results"):
+            raise ValueError("Run MMAD_matching first: the rule uses the settings it screened.")
+        ms = self.matching_settings
+        step = getattr(self, "profile_step", None) or ms["profile_step_list"][0]
+        tolerance = lookalike_tolerance if lookalike_tolerance is not None else step
+        au = None
+        if ring_width is not None:
+            width_source = "declared"
+        elif au_reference is not None:
+            ref, _ = match_reference(step, read_au_references(au_reference))
+            au = au_ring_width(ref["file"])
+            ring_width = au["width"]
+            width_source = "Au scan %s" % os.path.basename(ref["file"])
+        else:
+            width_source = "not given: the no-crystalline-phase test is not applied"
+        targets = list(self.target_structures)
+        settings = [tuple(r[0]) for r in self.match_results[0]]
+        if not getattr(self, "_simulated", None):
+            raise ValueError("No simulated reflections kept: run MMAD_matching again with this version.")
+
+        # the look-alike check's reflections: the sharpest broadening and finest step screened, at the file step
+        q_lo, q_hi = self.crop[0] * step, (self.crop[1] - 1) * step
+        sharp_br, fine_step = min(ms["xrd_broadening_list"]), min(ms["xrd_step_list"])
+        k_xrd = np.arange(q_lo, q_hi + fine_step, fine_step)
+        strong = {}
+        with contextlib.redirect_stdout(io.StringIO()):
+            for adr in self.cif_files:
+                name, curve, peaks = simul_xrd_peak(adr, k_xrd, sharp_br, ms["xrd_prominence_list"][0])
+                peaks = np.asarray(peaks, dtype=float)
+                if len(peaks):
+                    inten = np.interp(peaks, k_xrd, curve)
+                    peaks = peaks[inten >= min_intensity * inten.max()]
+                strong[name] = peaks
+
+        if position_error not in ("fitted", "half_bin") and not isinstance(position_error, (int, float)):
+            raise ValueError("position_error: 'fitted', 'half_bin' or a number (1/Å)")
+        rows = []
+        for i in range(self.num_sub):
+            for lv in range(self.num_comp):
+                line = np.asarray(self.profile[i * self.num_comp + lv], dtype=float)
+                comp = "LV%d" % (lv + 1)
+                row = {"sample": "SI%d" % (i + 1), "sample_name": self.sample_names[i], "component": comp,
+                       "fit_id": self.fit_id, "cif_library": self.cif_library_id,
+                       "frequency_label": getattr(self, "frequency_winners", {}).get("SI%d" % (i + 1), {}).get(comp)}
+                nominal = fit_peaks(line, step, self.crop, ms["profile_prominence"], ms["max_num_peaks"])
+                if not len(nominal["q"]):
+                    row.update(status="no profile", label="-", candidates="", reason="no peak in the crop (empty profile)")
+                    rows.append(row)
+                    continue
+                possible, won, margins, nominal_sets, widened = set(), {}, [], [], False
+                for p_step, xrd_step, br, xp in settings:
+                    fp = fit_peaks(line, p_step, self.crop, ms["profile_prominence"], ms["max_num_peaks"])
+                    if position_error == "fitted":
+                        err = fp["q_error"]
+                    elif position_error == "half_bin":
+                        err = np.full(len(fp["q"]), 0.5 * p_step)
+                    else:
+                        err = np.full(len(fp["q"]), float(position_error))
+                    names, _, peak_lists = self._simulated[(p_step, xrd_step, br, xp)]
+                    sims = {n: np.asarray(pk, dtype=float) for n, pk in zip(names, peak_lists) if n in targets}
+                    poss, winners, margin = first_place(fp["q"], err, sims, calibration_uncertainty)
+                    possible |= poss
+                    nominal_sets.append(frozenset(winners))
+                    widened = widened or poss != winners
+                    for w in winners:
+                        won[w] = won.get(w, 0) + (1 if len(winners) == 1 else 0)
+                    margins.append(margin)
+                real = nominal["significance"] >= SIGNIFICANT
+                sharpest = float(np.min(nominal["width"][real])) if real.any() else np.nan
+                crystalline = None if ring_width is None else bool(real.any() and sharpest < width_factor * ring_width)
+                lookalikes, own_seen, reason = [], {}, ""
+                # which part of the rule fails: (c) the winner is not the same single structure under every setting;
+                # (b) within a setting, another structure can come first within the uncertainty
+                fails_settings = len(set(nominal_sets)) > 1 or any(len(w) != 1 for w in nominal_sets)
+                fails_uncertainty = widened
+                fails_lookalike = False
+                if crystalline is False:
+                    status, candidates = NO_PHASE, set()
+                    reason = ("no peak above the noise is narrower than %g ring widths" % width_factor if real.any()
+                              else "no peak stands above the profile's noise")
+                elif len(possible) == 1:
+                    x = next(iter(possible))
+                    seen_peaks = fit_peaks(line, step, self.crop, seen_prominence, max_seen_peaks)["q"]
+                    blockers = []
+                    for y in targets:
+                        if y == x or not is_lookalike(nominal["q"], strong.get(x, []), strong.get(y, []), tolerance):
+                            continue
+                        lookalikes.append(y)
+                        own = own_reflections(strong.get(x, []), strong.get(y, []), tolerance)
+                        own_seen[y] = seen(own, seen_peaks, tolerance)
+                        if not own_seen[y]:
+                            blockers.append(y)
+                    if blockers:
+                        fails_lookalike = True
+                        status, candidates = "undecided", {x} | set(blockers)
+                        reason = "look-alike: none of %s's own reflections against %s is seen" % (x, ", ".join(blockers))
+                    else:
+                        status, candidates = "labeled", {x}
+                        reason = "first under every setting and within the uncertainty"
+                else:
+                    status, candidates = "undecided", possible
+                    parts = []
+                    if fails_settings:
+                        parts.append("the winner changes between the %d settings (%s)" % (
+                            len(settings), ", ".join("%s %d" % (n, c) for n, c in sorted(won.items(), key=lambda t: -t[1]))))
+                    if fails_uncertainty:
+                        parts.append("another structure can come first within the peak and calibration uncertainty")
+                    reason = "; ".join(parts)
+                finite = [m for m in margins if np.isfinite(m)]
+                row.update(status=status, label=label_text(status, candidates, next(iter(candidates)) if candidates else ""),
+                           candidates=", ".join(sorted(candidates)), reason=reason, fails_settings=fails_settings,
+                           fails_uncertainty=fails_uncertainty, fails_lookalike=fails_lookalike,
+                           settings_won="; ".join("%s %d" % (n, c) for n, c in sorted(won.items(), key=lambda t: -t[1])),
+                           settings=len(settings),
+                           margin=float(min(finite)) if len(finite) == len(margins) and finite else np.nan,
+                           peaks_q=", ".join("%.4f" % q for q in nominal["q"]),
+                           peaks_error=", ".join("%.4f" % e for e in nominal["q_error"]),
+                           peaks_width=", ".join("%.4f" % w for w in nominal["width"]),
+                           peaks_significance=", ".join("%.0f" % v for v in nominal["significance"]),
+                           sharpest_width=sharpest, ring_width=ring_width, lookalikes=", ".join(lookalikes),
+                           own_reflections_seen="; ".join("against %s: %s" % (y, ", ".join("%.3f" % q for q in v) or "none")
+                                                          for y, v in own_seen.items()))
+                rows.append(row)
+        table = pd.DataFrame(rows)
+        self.margin_labels = table
+        self.margin_settings = {"ring_width": ring_width, "ring_width_source": width_source, "width_factor": width_factor,
+                                "calibration_uncertainty": calibration_uncertainty, "position_error": position_error,
+                                "lookalike_tolerance": tolerance, "min_intensity": min_intensity,
+                                "seen_prominence": seen_prominence, "max_seen_peaks": max_seen_peaks,
+                                "au_rings": None if au is None else au["rings"], "cif_library": self.cif_library_id}
+        if save and getattr(self, "run_dir", None):
+            table.to_csv(self.run_path("labels_with_margins.csv"), index=False)
+            if getattr(self, "_record_depth", 1) <= 1:
+                counts = table["status"].value_counts().to_dict()
+                self.run_record.resolve(labels_table="labels_with_margins.csv", status_counts=counts, **self.margin_settings)
+        return table
+
+    def control_report(self, control, absent, save=True):
+        """On declared control sample(s), every component whose label, or the structures that can come first,
+        include a structure declared absent there; with today's Frequency label beside it.
+        control: sample name(s) (sample_names) or "SI#" label(s); absent: structure name(s)."""
+        if not hasattr(self, "margin_labels"):
+            raise ValueError("Run label_with_margins first.")
+        control = [control] if isinstance(control, str) else list(control)
+        absent = [absent] if isinstance(absent, str) else list(absent)
+        t = self.margin_labels
+        unknown = [c for c in control if c not in set(t["sample"]) | set(t["sample_name"])]
+        if unknown:
+            raise ValueError("unknown control sample(s) %s; the samples are %s" % (unknown, list(t["sample_name"].unique())))
+        mine = t[t["sample"].isin(control) | t["sample_name"].isin(control)]
+        rows = []
+        for _, r in mine.iterrows():
+            cands = [c for c in str(r.get("candidates", "")).split(", ") if c]
+            today = r.get("frequency_label")
+            if today in absent or any(a in cands for a in absent):
+                rows.append({"sample": r["sample"], "sample_name": r["sample_name"], "component": r["component"],
+                             "today_label": today, "today_label_absent": today in absent, "label": r["label"],
+                             "label_absent": r["status"] == "labeled" and r["label"] in absent,
+                             "candidates": r["candidates"]})
+        table = pd.DataFrame(rows, columns=["sample", "sample_name", "component", "today_label", "today_label_absent",
+                                            "label", "label_absent", "candidates"])
+        self.control_table = table
+        self.control_settings = {"control": control, "absent": absent}
+        if save and getattr(self, "run_dir", None):
+            table.to_csv(self.run_path("control_report.csv"), index=False)
+            if getattr(self, "_record_depth", 1) <= 1:
+                self.run_record.resolve(control_table="control_report.csv", control=control, absent=absent,
+                                        today_labels_absent=int(table["today_label_absent"].sum()) if len(table) else 0,
+                                        labels_absent=int(table["label_absent"].sum()) if len(table) else 0)
+        return table
 
     def best_match_diff(self):
         """Diff rule: the parameter set with the largest mean gap between the scores of each
@@ -1038,7 +1264,10 @@ class phase_analysis:
         report.append("## 1. Configuration")
         if getattr(self, "run_dir", None):
             report.append(f"- **Run Folder** (outputs and run_record.json): `{self.run_dir}`")
-        report.append(f"- **Target Structures (CIF Library)**: {self.target_structures}")
+        report.append(f"- **Target Structures (CIF Library)**: {self.target_structures}"
+                      + (f" (library `{self.cif_library_id}`)" if getattr(self, "cif_library_id", None) else ""))
+        if getattr(self, "fit_id", None):
+            report.append(f"- **Profiles from Fit**: `{self.fit_id}`")
         report.append(f"- **Profile Shape**: {self.profile.shape}")
         report.append(f"- **Crop Window**: `{self.crop}` (indices: `{self.crop[0]}~{self.crop[1]}`)")
         if getattr(self, 'crop_q', None) is not None:
@@ -1271,6 +1500,38 @@ class phase_analysis:
                 report.append("\n".join(lines_))
             report.append("")
 
+        if getattr(self, "margin_labels", None) is not None and len(self.margin_labels):
+            t, st = self.margin_labels, self.margin_settings
+            counts = t["status"].value_counts()
+            report.append("## Labels with Margins")
+            width = ("%.4f 1/Å (%s)" % (st["ring_width"], st["ring_width_source"])) if st["ring_width"] is not None \
+                else st["ring_width_source"]
+            report.append(f"A label is given only when it survives the measurement's own uncertainty: the structure must come "
+                          f"first under every screened setting, with every peak moved within its position uncertainty "
+                          f"({st['position_error']}) and the q-axis stretched by up to {100 * st['calibration_uncertainty']:g}%; "
+                          f"a look-alike that explains every peak too blocks the label unless one of the label's own reflections "
+                          f"is seen. A component with no peak (standing five times its noise above its surroundings) "
+                          f"narrower than {st['width_factor']:g} ring widths is \"no crystalline phase\". Ring width: {width}. CIF library `{st['cif_library']}`. "
+                          f"Today's rules above are unchanged. Full table: labels_with_margins.csv.")
+            report.append("- " + "; ".join("%s: %d" % (k, v) for k, v in counts.items()))
+            headers = ["Sample", "Component", "Label", "Frequency Label (Today)", "Margin (1/Å)", "Why"]
+            lines_ = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
+            for _, r in t.iterrows():
+                m = r.get("margin")
+                margin = "-" if m is None or not np.isfinite(m) else "%.4f" % m
+                lines_.append(f"| {r['sample_name']} | {r['component']} | {r['label']} | {r.get('frequency_label') or '-'} | "
+                              f"{margin} | {r.get('reason', '')} |")
+            report.append("\n".join(lines_))
+            report.append("")
+            if getattr(self, "control_table", None) is not None:
+                c, cs = self.control_table, self.control_settings
+                report.append(f"### Control: {', '.join(cs['control'])} (declared absent: {', '.join(cs['absent'])})")
+                report.append(f"Today's Frequency rule labels {int(c['today_label_absent'].sum()) if len(c) else 0} control "
+                              f"component(s) as a declared-absent structure; the new rule labels "
+                              f"{int(c['label_absent'].sum()) if len(c) else 0}. Every component where an absent structure "
+                              "is the label today or can come first: control_report.csv.")
+                report.append("")
+
         if hasattr(self, 'mean_areas') and self.mean_areas is not None:
             report.append("## 4. Cluster Size and Area Analysis")
             label_list = np.unique(self.df_summary['LV'].values)
@@ -1381,5 +1642,6 @@ class phase_analysis:
 
 # Steps whose settings go into the run record.
 for _name in ("phase_matching_initialization", "MMAD_matching", "best_match_diff", "best_match_frequency",
-              "best_match_median", "neighbor_phase_initialization", "closest_neighbor_analysis", "lookalike_report"):
+              "best_match_median", "neighbor_phase_initialization", "closest_neighbor_analysis", "lookalike_report",
+              "label_with_margins", "control_report"):
     setattr(phase_analysis, _name, recorded(getattr(phase_analysis, _name)))

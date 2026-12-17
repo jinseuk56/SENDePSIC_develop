@@ -6,7 +6,8 @@ planted area fractions: each phase's pixels show its rings on a broad diffuse hu
 pixels ("none") the hump only. Two more kinds of region can be planted: a mixture, where phases
 overlap along the beam (each phase's rings at its weight), and "vacuum", a low-count region with a
 faint hump. A scan can be written with a wrong q step (a calibration error), and an Au
-cross-grating calibration file can be written in the form the ePSIC processing writes. The files are
+cross-grating calibration file, or a whole Au scan with gold's rings drawn about a known ellipse at a
+known width, can be written in the form the ePSIC processing writes. The files are
 written in the layout the loader reads:
 <root>/<subfolder>/<datetime>/<datetime>_azimuthal_var.hspy, _azimuthal_mean.hspy and
 _azimuthal_data_centre.png, with the q step and scan step in the axes. Matching CIF files
@@ -119,6 +120,61 @@ def write_au_reference(folder, datetime, step, camera_length=0.2):
     path = os.path.join(out, "%s_CL_%dcm.json" % (datetime, round(100 * camera_length)))
     with open(path, "w") as f:
         json.dump({"reciprocal_space_pix(1/A)": float(step), "nominal_camera_length(m)": float(camera_length)}, f)
+    return path
+
+
+def write_au_scan(folder, datetime, step, ring_width, p_ellipse=(80.0, 79.0, 62.0, 58.0, 0.5), camera_length=0.2,
+                  size=160, scan=(4, 4), seed=0):
+    """An Au cross-grating scan as the ePSIC processing leaves it: <folder>/<datetime>/<datetime>_data.hdf5
+    (frames at Experiments/__unnamed__/data, scan x scan x size x size) and <datetime>_CL_<cm>cm.json with
+    the reciprocal pixel size, the camera length and p_ellipse (x0, y0, a, b, theta). The pattern has gold's
+    rings, each a Gaussian of full width ring_width (1/Å) in q, drawn with py4DSTEM's forward ellipse map
+    (x = x0 + a r cos(phi) cos(theta) + b r sin(phi) sin(theta), y = y0 + a r cos(phi) sin(theta) - b r
+    sin(phi) cos(theta), q = r sqrt(a b) step), on a falling background, with counting noise. Returns the
+    json path."""
+    import h5py
+    from .reference import au_ring_positions
+    x0, y0, a, b, theta = [float(v) for v in p_ellipse]
+    scale = np.sqrt(a * b) * step
+    sigma = ring_width / (2 * np.sqrt(2 * np.log(2)))
+    image = np.zeros((size, size))
+    phi = np.linspace(0, 2 * np.pi, 4000, endpoint=False)
+    for q0 in au_ring_positions(size * step * 1.5):
+        rq = np.linspace(q0 - 4 * sigma, q0 + 4 * sigma, 161)
+        for qr in rq[rq > 0]:
+            r = qr / scale
+            weight = np.exp(-0.5 * ((qr - q0) / sigma) ** 2) * r      # ring density times the area element
+            x = x0 + a * r * np.cos(phi) * np.cos(theta) + b * r * np.sin(phi) * np.sin(theta)
+            y = y0 + a * r * np.cos(phi) * np.sin(theta) - b * r * np.sin(phi) * np.cos(theta)
+            ix, iy = np.rint(x).astype(int), np.rint(y).astype(int)
+            ok = (ix >= 0) & (ix < size) & (iy >= 0) & (iy < size)
+            np.add.at(image, (ix[ok], iy[ok]), weight)
+    density = np.zeros_like(image)
+    norm = np.zeros_like(image)
+    # the same splatting with unit weight gives the area each pixel received, so the image is a density
+    for q0 in au_ring_positions(size * step * 1.5):
+        rq = np.linspace(q0 - 4 * sigma, q0 + 4 * sigma, 161)
+        for qr in rq[rq > 0]:
+            r = qr / scale
+            x = x0 + a * r * np.cos(phi) * np.cos(theta) + b * r * np.sin(phi) * np.sin(theta)
+            y = y0 + a * r * np.cos(phi) * np.sin(theta) - b * r * np.sin(phi) * np.cos(theta)
+            ix, iy = np.rint(x).astype(int), np.rint(y).astype(int)
+            ok = (ix >= 0) & (ix < size) & (iy >= 0) & (iy < size)
+            np.add.at(norm, (ix[ok], iy[ok]), r)
+    density[norm > 0] = image[norm > 0] / norm[norm > 0]
+    X, Y = np.meshgrid(np.arange(size), np.arange(size), indexing="ij")
+    background = 100.0 * np.exp(-np.hypot(X - x0, Y - y0) * step / 0.3)
+    mean = background + 80.0 * density
+    rng = np.random.default_rng(seed)
+    frames = rng.poisson(np.broadcast_to(mean, tuple(scan) + mean.shape)).astype(np.uint16)
+    out = os.path.join(folder, datetime)
+    os.makedirs(out, exist_ok=True)
+    with h5py.File(os.path.join(out, datetime + "_data.hdf5"), "w") as f:
+        f.create_dataset("Experiments/__unnamed__/data", data=frames)
+    path = os.path.join(out, "%s_CL_%dcm.json" % (datetime, round(100 * camera_length)))
+    with open(path, "w") as f:
+        json.dump({"reciprocal_space_pix(1/A)": float(step), "p_ellipse": [x0, y0, a, b, theta],
+                   "nominal_camera_length(m)": float(camera_length)}, f)
     return path
 
 
