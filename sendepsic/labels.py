@@ -17,10 +17,31 @@ first. Then the look-alike check:
     does (its nearest reflection no farther than X's plus one profile bin). X keeps its label only if at
     least one of its own reflections (an X reflection with no Y reflection within one bin) is seen in the
     profile; otherwise the component is "undecided between X and Y".
+    Since the thirteenth batch (the default), X and Y each first take their own best q factor within the scale
+    bound (scaled_pair), and their reflections are the CIF's rings unbroadened: a few percent between the data
+    and an ideal CIF, or how rings that may be absent would merge, does not decide the label. A look-alike
+    then explains every significant peak about as well as X, so no significant peak tells them apart, and a
+    noise-level bump near one of X's own reflections is no evidence (a large cell has rings nearly
+    everywhere): every look-alike leaves the component "undecided between X and Y".
 
 The score is today's: the sum over the component's peaks of the distance to the nearest simulated
 reflection. Peak positions are fitted between channels (fit_peaks), each with an error from the profile's
 own noise. cif_library_id names a set of candidate CIFs by their contents.
+
+What the rule matches (the defaults since the thirteenth batch):
+- the component's significant peaks (significant_peaks): every peak standing SIGNIFICANT (5) times the
+  profile's noise above its surroundings, up to 12. A component with none is "no peak above the noise".
+- each candidate simulated once, broadened to the component's own peak width (measured_broadening: the
+  median full width at half height of its significant peaks, as a Gaussian sigma), instead of under each
+  screened broadening. The broadening decides which reflections merge; the measured width says which merge
+  in the data.
+Reported beside the label, not used to choose it:
+- the q factor (fit_q_factor): how far the data's rings sit from a structure's simulated rings, as the
+  factor f (data q = f x CIF q) that best fits the significant peaks within a declared bound. Real
+  crystals need not match an ideal CIF (strain, composition, temperature, calibration), so a few percent is
+  expected. The factor is not used to choose because, left free, large cells index nearly every peak.
+- reflection_family: whether the significant peaks are orders of one reflection (q in ratios 1:2:3).
+  Such a label rests on one spacing, which many structures share.
 """
 import hashlib
 import itertools
@@ -30,7 +51,9 @@ import numpy as np
 from scipy.signal import find_peaks, peak_widths
 
 NO_PHASE = "no crystalline phase"
-SIGNIFICANT = 5.0      # a peak counts for the no-crystalline-phase test when its prominence is this many noise levels
+NO_PEAK = "no peak above the noise"
+SIGNIFICANT = 5.0      # a peak is significant when its prominence is this many noise levels
+FWHM_PER_SIGMA = 2 * np.sqrt(2 * np.log(2))
 MAX_COMBINATIONS = 20000
 
 
@@ -73,6 +96,79 @@ def fit_peaks(line, step, crop, prominence, max_num_peaks):
     significance = prom / sigma if sigma > 0 else np.full(len(prom), np.inf)
     return {"q": (start + peaks + shift) * step, "q_error": err * step, "width": width, "prominence": prom,
             "significance": significance, "channel": start + peaks}
+
+
+def significant_peaks(line, step, crop, prominence=1e-8, max_num_peaks=12, significance=SIGNIFICANT):
+    """The profile's peaks that stand at least `significance` noise levels above their surroundings (up to
+    max_num_peaks, most prominent first), as fit_peaks gives them. prominence is the find_peaks threshold on
+    the profile divided by its maximum in the crop; a peak must pass both."""
+    fp = fit_peaks(line, step, crop, prominence, max_num_peaks)
+    keep = fp["significance"] >= significance
+    return {k: v[keep] for k, v in fp.items()}
+
+
+def measured_broadening(widths):
+    """The Gaussian sigma (1/Å) of a component's peaks: the median of their full widths at half height over
+    2 sqrt(2 ln 2). NaN without peaks."""
+    widths = np.asarray(widths, dtype=float)
+    widths = widths[np.isfinite(widths) & (widths > 0)]
+    return float(np.median(widths) / FWHM_PER_SIGMA) if len(widths) else np.nan
+
+
+def fit_q_factor(peaks, reflections, bound, min_peaks=2):
+    """The factor f within 1 +- bound that best fits the peaks to f x reflections (data q = f x CIF q), by
+    today's score (the sum of distances to the nearest reflection). The score is piecewise linear in f and
+    its minimum lies where a peak meets a reflection, or at a bound, so those points are searched exactly;
+    of equal scores the factor closest to 1 is kept. Returns (f, score at f, at_bound). With fewer than
+    min_peaks peaks f is NaN (for a reported factor: one peak fits any reflection within the bound)."""
+    p = np.asarray(peaks, dtype=float)
+    r = np.asarray(reflections, dtype=float)
+    r = r[r > 0]
+    if len(p) < max(min_peaks, 1) or not len(r):
+        return np.nan, np.nan, False
+    ratios = (p[:, None] / r[None, :]).ravel()
+    factors = np.unique(np.concatenate([[1.0 - bound, 1.0, 1.0 + bound],
+                                        ratios[(ratios >= 1.0 - bound) & (ratios <= 1.0 + bound)]]))
+    scores = np.array([score(p, f * r) for f in factors])
+    best = scores.min()
+    tied = factors[scores <= best + 1e-12]
+    f = float(tied[np.argmin(np.abs(tied - 1.0))])
+    return f, float(best), bool(np.isclose(f, 1.0 - bound) or np.isclose(f, 1.0 + bound))
+
+
+def reflection_family(q, errors, tolerance):
+    """Whether peaks are orders of one reflection: with the lowest peak as order 1, every peak's order is
+    its q over the lowest peak's, rounded; the orders must differ, and every peak must lie within its error
+    plus tolerance of its order times the fitted base (least squares over the orders). Returns (base q,
+    orders) or None. Fewer than two peaks: None (see the caller for one peak)."""
+    q = np.asarray(q, dtype=float)
+    e = np.asarray(errors, dtype=float)
+    if len(q) < 2:
+        return None
+    k = np.argsort(q)
+    q, e = q[k], e[k]
+    if q[0] <= 0:
+        return None
+    n = np.round(q / q[0]).astype(int)
+    if np.any(n < 1) or len(set(n.tolist())) != len(n):
+        return None
+    base = float(np.sum(n * q) / np.sum(n * n))
+    if np.all(np.abs(q - n * base) <= e + tolerance):
+        return base, n.tolist()
+    return None
+
+
+def family_text(q, errors, tolerance):
+    """The reflection-family flag of a component's significant peaks: "orders 1, 2, 3 of 0.1641 1/Å
+    (d = 6.09 Å)", "one peak (d = ...)" or ""."""
+    q = np.asarray(q, dtype=float)
+    if len(q) == 1:
+        return "one peak (d = %.2f Å)" % (1.0 / q[0]) if q[0] > 0 else "one peak"
+    fam = reflection_family(q, errors, tolerance)
+    if fam is None:
+        return ""
+    base, orders = fam
+    return "orders %s of %.4f 1/Å (d = %.2f Å)" % (", ".join(str(o) for o in orders), base, 1.0 / base)
 
 
 def score(peaks, reflections):
@@ -126,6 +222,20 @@ def first_place(peaks, errors, reflections, stretch):
     return possible, winners, float(margin)
 
 
+def scaled_pair(peaks, x_refl, y_refl, bound):
+    """X's and Y's reflections, each scaled by its own best q factor within 1 +- bound (fit_q_factor, from one
+    peak on), so that a few percent between the data and an ideal CIF does not decide which structure explains
+    the peaks better. Returns (X scaled, Y scaled, X's factor, Y's factor); a structure without reflections
+    keeps factor 1."""
+    out = []
+    for refl in (x_refl, y_refl):
+        refl = np.asarray(refl, dtype=float)
+        f = fit_q_factor(peaks, refl, bound, min_peaks=1)[0] if bound > 0 else 1.0
+        f = 1.0 if not np.isfinite(f) else f
+        out.append((refl * f, f))
+    return out[0][0], out[1][0], out[0][1], out[1][1]
+
+
 def own_reflections(x_refl, y_refl, tolerance):
     """Reflections of X with no Y reflection within tolerance."""
     x_refl, y_refl = np.asarray(x_refl, dtype=float), np.asarray(y_refl, dtype=float)
@@ -154,8 +264,8 @@ def seen(reflections, profile_peaks, tolerance):
 def label_text(status, candidates, label):
     if status == "labeled":
         return label
-    if status == NO_PHASE:
-        return NO_PHASE
+    if status in (NO_PHASE, NO_PEAK):
+        return status
     return "undecided between " + " and ".join(sorted(candidates))
 
 

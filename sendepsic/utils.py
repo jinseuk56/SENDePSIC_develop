@@ -284,18 +284,50 @@ def profile_peak(line, k_step, crop=None, peak_prominence=1E-10, max_num_peaks=3
     peaks = peaks[peak_argsort][-max_num_peaks:]
     return peaks
 
+_CIF_REFLECTIONS = {}
+
+
+def cif_reflections(adr, k_max):
+    """(|g|, intensity) of a CIF's reflections up to k_max (1/Å), as py4DSTEM computes them. Kept per file
+    (path, size and modification time) and k_max, so a structure is read once per run."""
+    st = os.stat(adr)
+    key = (os.path.abspath(adr), st.st_size, st.st_mtime_ns, float(k_max))
+    if key not in _CIF_REFLECTIONS:
+        try:
+            crystal_cif = py4DSTEM.process.diffraction.Crystal.from_CIF(adr, conventional_standard_structure=False)
+        except Exception:
+            crystal_cif = py4DSTEM.process.diffraction.Crystal.from_CIF(adr, conventional_standard_structure=True)
+        crystal_cif.calculate_structure_factors(k_max)
+        _CIF_REFLECTIONS[key] = (np.array(crystal_cif.g_vec_leng), np.array(crystal_cif.struct_factors_int))
+    return _CIF_REFLECTIONS[key]
+
+
+def cif_rings(adr, q_lo, q_hi, merge=1e-4):
+    """A CIF's rings between q_lo and q_hi (1/Å), unbroadened: the distinct reflection lengths (those within
+    `merge` of each other counted as one) and each ring's summed intensity. Returns (q, intensity)."""
+    g_len, g_int = cif_reflections(adr, q_hi + merge)
+    keep = (g_len >= q_lo - merge) & (g_len <= q_hi + merge)
+    g_len, g_int = g_len[keep], g_int[keep]
+    if not len(g_len):
+        return np.array([]), np.array([])
+    order = np.argsort(g_len)
+    g_len, g_int = g_len[order], g_int[order]
+    starts = np.concatenate([[0], np.where(np.diff(g_len) > merge)[0] + 1])
+    q = np.array([g_len[a:b].mean() for a, b in zip(starts, list(starts[1:]) + [len(g_len)])])
+    inten = np.add.reduceat(g_int, starts)
+    return q, inten
+
+
 def simul_xrd_peak(adr, k_range, broadening, peak_prominence):
+    """A CIF's simulated 1D profile on k_range, broadened by a Gaussian of sigma `broadening` (1/Å), and its
+    peaks (find_peaks with peak_prominence on the profile normalized to 1): (name, profile, peak q)."""
     basename = os.path.basename(adr).split('.')[0]
-    try:
-        crystal_cif = py4DSTEM.process.diffraction.Crystal.from_CIF(adr, conventional_standard_structure=False)
-    except:
-        crystal_cif = py4DSTEM.process.diffraction.Crystal.from_CIF(adr, conventional_standard_structure=True)
-    crystal_cif.calculate_structure_factors(k_range[-1])
+    g_len, g_int = cif_reflections(adr, k_range[-1])
 
     from_cif = py4DSTEM.process.diffraction.utils.calc_1D_profile(
         k_range,
-        crystal_cif.g_vec_leng,
-        crystal_cif.struct_factors_int,
+        g_len,
+        g_int,
         k_broadening=broadening,
         int_scale=1.0,
         normalize_intensity=True)
