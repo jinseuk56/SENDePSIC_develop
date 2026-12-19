@@ -184,11 +184,17 @@ def check_lookalikes_on_planted_scans(tmp):
     That is the twelfth batch's mode (peaks="matching", broadening="screened": the matching's three peaks, all
     below 0.45 1/Å, and A's own reflections seen). With the defaults each structure first takes its own q factor
     within 5%, so A_2pct (A's rings at a factor 1.02) leaves A undecided, while A_10pct (outside the bound)
-    does not."""
+    does not. Since the fourteenth batch the first-place test takes the q factors too, so A and A_2pct already tie
+    there; with scaled_first_place=False the look-alike check decides, as in the thirteenth batch."""
     _, t, phases = _planted_phase(tmp, candidates=("A", "B", "A_big"), ring_width=guarantees.PLANTED_RING_WIDTH)
     a_rows = t[[phases[int(c[2:]) - 1] == "A" for c in t["component"]]]
     assert set(a_rows["label"]) == {"undecided between A and A_big"}, a_rows["label"].tolist()
     _, t, _ = _planted_phase(tmp, candidates=("A", "B", "A_2pct"), ring_width=guarantees.PLANTED_RING_WIDTH)
+    a_rows = t[[phases[int(c[2:]) - 1] == "A" for c in t["component"]]]
+    assert set(a_rows["label"]) == {"undecided between A and A_2pct"}, a_rows[["label", "lookalikes"]]
+    assert all("each at its own q factor within 5%" in v for v in a_rows["reason"]), a_rows["reason"].tolist()
+    _, t, _ = _planted_phase(tmp, candidates=("A", "B", "A_2pct"), ring_width=guarantees.PLANTED_RING_WIDTH,
+                             scaled_first_place=False)
     a_rows = t[[phases[int(c[2:]) - 1] == "A" for c in t["component"]]]
     assert set(a_rows["label"]) == {"undecided between A and A_2pct"}, a_rows[["label", "lookalikes"]]
     assert all(v.startswith("A_2pct (q factor 1.020; A 1.000)") for v in a_rows["lookalikes"]), a_rows["lookalikes"]
