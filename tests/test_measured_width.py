@@ -1,7 +1,8 @@
 """Checks for the thirteenth batch: matching on what a component's profile can show.
 
 Run with:  python tests/test_measured_width.py
-Significant peaks, broadening from the measured peak width, the q factor (reported, not used to choose), the
+Significant peaks, broadening from the measured peak width, the q factor (reported; since the fourteenth batch
+also used in the first-place test, see tests/test_synthesis.py), the
 reflection-family flag, the scaled look-alike check, the CIF's rings, and label_with_margins on planted scans
 with the new defaults and in the twelfth batch's mode. Each check builds small synthetic data in a temporary
 folder.
@@ -170,7 +171,7 @@ def check_defaults_on_planted_scans(tmp):
     assert st["peaks"] == "significant" and st["broadening"] == "measured" and st["scale_bound"] == 0.05, st
     assert step["resolved"]["settings"] == 1 and step["resolved"]["family_tolerance"] == 0.5 * guarantees.STEP
     report = quiet(pa.summary_report)
-    assert "q Factor" in report and "Reflection Family" in report and "not used to choose" in report
+    assert "q Factor" in report and "Reflection Family" in report and "used in the first-place test" in report
 
 
 def check_twelfth_batch_mode(tmp):
@@ -193,8 +194,8 @@ def check_twelfth_batch_mode(tmp):
 
 
 def check_offset_reported(tmp):
-    """A CIF with A's cell 3% larger: its q factor on the A components reads 1.030 (within 0.003); the factor is
-    reported, not used to choose."""
+    """A CIF with A's cell 3% larger: its q factor on the A components reads 1.030 (within 0.003). Whether the
+    factor also decides the label is checked in tests/test_synthesis.py (check_scaled_first_place)."""
     _, t, phases = tpm._planted_phase(tmp, candidates=("A_offset", "B"), ring_width=guarantees.PLANTED_RING_WIDTH)
     a_rows = t[[phases[int(c[2:]) - 1] == "A" for c in t["component"]]]
     assert len(a_rows) == 2

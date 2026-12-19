@@ -171,6 +171,27 @@ def labels_from_winners(winners, datasets):
     return labels
 
 
+def labels_from_margins(table, datasets):
+    """{dataset: phase} from the labels with margins (phase_analysis.label_with_margins: its table or the path
+    of labels_with_margins.csv), for per-area ACOM datasets named ..._sub_index_<i>_LV<j>_clustering. Only
+    labeled components get a phase: an undecided component, "no crystalline phase" or "no peak above the noise"
+    is left out, and phase_texture lists it as unlabeled."""
+    import pandas as pd
+    t = pd.read_csv(table) if isinstance(table, str) else table
+    labeled = {(str(r["sample"]), str(r["component"])): str(r["label"]) for _, r in t.iterrows()
+               if r.get("status") == "labeled"}
+    labels = {}
+    for d in datasets:
+        if "_sub_index_" not in d or "_LV" not in d:
+            continue
+        sub = int(d.split("_sub_index_")[1].split("_")[0])
+        lv = int(d.split("_LV")[1].split("_")[0])
+        phase = labeled.get(("SI%d" % sub, "LV%d" % lv))
+        if phase is not None:
+            labels[d] = phase
+    return labels
+
+
 def _uvw_str(uvw):
     return "⟨" + "".join(str(int(v)) if v >= 0 else "̅" + str(int(-v)) for v in uvw) + "⟩"
 
