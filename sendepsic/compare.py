@@ -120,7 +120,11 @@ def sample_contrasts(table, reference=None, level=0.95, value="fraction"):
                        df=df, ci_low=lo, ci_high=hi, level=level,
                        excludes_zero=(bool(lo > 0 or hi < 0) if np.isfinite(lo) else None))
             rows.append(row)
-    return pd.DataFrame(rows)
+    # with one sample there is no pair: the table is empty but keeps its columns
+    columns = keys + [c for c in ("main_ring_q", "fit_id") if c in table.columns] + [
+        "sample_a", "sample_b", "scans_a", "scans_b", "mean_a", "mean_b", "difference", "sd_a", "sd_b", "df",
+        "ci_low", "ci_high", "level", "excludes_zero"]
+    return pd.DataFrame(rows, columns=columns)
 
 
 def _run_info(run_dir, table):
