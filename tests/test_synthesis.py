@@ -102,19 +102,19 @@ def check_own_pixels_whole_scan(tmp):
 
 def check_labels_with_margins(tmp):
     """The synthesis takes the labels with margins: an undecided component gets a cell per candidate, "no
-    crystalline phase" none; today's rules stay selectable; the margins are required for the default."""
+    crystalline phase" none; today's rules stay selectable; the chosen labels must have been made."""
     rpa, pa, per_area, _ = guarantees.planted_synthesis_inputs()
     t = pa.margin_labels.copy()
     t.loc[1, ["status", "label", "candidates"]] = ["undecided", "undecided between A and B", "A, B"]
     per_area["run_2D_DP_sub_index_1_LV2_clustering_orientation_maps"]["B"] = \
         guarantees._orientation_map([(0, 0, 1)] * 2)
     pa.margin_labels = t
-    rows, _, _ = table(tmp, rpa, pa, per_area)
+    rows, _, _ = table(tmp, rpa, pa, per_area, label_rule="margins")
     cell = rows[(SCANS[0], "LV2")]["Beam (Out-of-Plane)"]
     assert cell.startswith("A: ⟨111⟩ 100%") and "; B: ⟨001⟩ 100%" in cell, cell
     assert rows[(SCANS[0], "LV2")]["Label From"] == "labels with margins"
     t.loc[0, ["status", "label", "candidates"]] = ["no crystalline phase", NO_PHASE, ""]
-    rows, _, _ = table(tmp, rpa, pa, per_area)
+    rows, _, _ = table(tmp, rpa, pa, per_area, label_rule="margins")
     assert rows[(SCANS[0], "LV1")]["Beam (Out-of-Plane)"] == "-"
     assert rows[(SCANS[0], "LV1")]["Orientation From"] == "no phase to match"
     # today's rules
@@ -122,8 +122,8 @@ def check_labels_with_margins(tmp):
     rows, _, _ = table(tmp, rpa, pa, per_area, label_rule="frequency")
     assert rows[(SCANS[0], "LV2")]["Label"] == "B" and rows[(SCANS[0], "LV2")]["Label From"] == "Frequency rule"
     assert rows[(SCANS[0], "LV2")]["Beam (Out-of-Plane)"].startswith("⟨001⟩ 100%")
-    del pa.margin_labels
-    for bad in (dict(), dict(label_rule="best")):
+    del pa.margin_labels, pa.together_labels
+    for bad in (dict(), dict(label_rule="margins"), dict(label_rule="best")):
         try:
             table(tmp, rpa, pa, per_area, **bad)
             raise AssertionError("accepted %s" % bad)
@@ -189,14 +189,14 @@ def check_report_and_record(tmp):
         report = quiet(comprehensive_scientific_synthesis, rpa, pa, acom_path, cif_paths=["A.cif"], output_dir=out)
     finally:
         synthesis.phase_infos = synthesis_infos
-    for text in ("`planted`", "planted masks", "labels with margins", "planted-library", "disk_threshold 0.1",
+    for text in ("`planted`", "planted masks", "read from all components of a sample together", "planted-library", "disk_threshold 0.1",
                  "beam_energy_kv 300", "⟨001⟩ 75%", "| Sample | Scan | Component | Label | Label From |"):
         assert text in report, text
     run = os.path.join(out, os.listdir(out)[0])
     assert sorted(os.listdir(run)) == ["run_record.json", "synthesis_report.md", "synthesis_table.csv"]
     with open(os.path.join(run, "run_record.json")) as f:
         record = json.load(f)
-    assert record["kind"] == "synthesis" and record["inputs"]["label_rule"] == "margins"
+    assert record["kind"] == "synthesis" and record["inputs"]["label_rule"] == "together"
     step = record["steps"][-1]
     assert step["settings"]["fit"]["ids"] and step["resolved"]["rows"] == 4
     assert len(pd.read_csv(os.path.join(run, "synthesis_table.csv"))) == 4

@@ -1,3 +1,4 @@
+import contextlib
 import os
 import pickle
 import warnings
@@ -7,6 +8,8 @@ from matplotlib.patches import Patch
 from scipy.ndimage import gaussian_filter
 from sklearn.cluster import KMeans
 from sklearn.preprocessing import normalize
+
+MANY_DIRECTIONS = 10000        # beam directions of one crystal's search (cubic: about 1,000 at 1 degree)
 
 
 # ---------------------------------------------------------------------------
@@ -62,40 +65,134 @@ def _same_corners(a, b, tol_deg=0.5):
     return all(np.max(b @ va) >= cos_tol for va in a) and all(np.max(a @ vb) >= cos_tol for vb in b)
 
 
+@contextlib.contextmanager
+def _symmetry_of(analyzer):
+    """py4DSTEM's orientation_plan reads the symmetry from all atoms, with pymatgen's SpacegroupAnalyzer; inside
+    this block it gets the given analyzer instead."""
+    import pymatgen.symmetry.analyzer as module
+    original = module.SpacegroupAnalyzer
+    module.SpacegroupAnalyzer = lambda *args, **kwargs: analyzer
+    try:
+        yield
+    finally:
+        module.SpacegroupAnalyzer = original
+
+
+def symmetry_wedge(group, seed=0):
+    """The three corners of one symmetry wedge of a Laue group: the triangle of directions its mirror planes cut
+    out, found from the rotation matrices themselves, so it holds in any setting of the CIF. None for the groups whose
+    mirrors cut no triangle (-1, 2/m, 4/m, -3, -3m, 6/m, m-3)."""
+    normals = []
+    for m in group:
+        if np.linalg.det(m) < 0 and abs(np.trace(m) - 1) < 1e-3:      # a mirror: its normal has eigenvalue -1
+            w, v = np.linalg.eig(m)
+            n = np.real(v[:, np.argmin(np.abs(w + 1))])
+            normals.append(n / np.linalg.norm(n))
+    if len(normals) < 3:
+        return None
+    normals = np.array(normals)
+    inside = np.random.default_rng(seed).normal(size=3)
+    normals *= np.sign(normals @ inside)[:, None]
+    corners = []
+    for i in range(len(normals)):
+        for j in range(i):
+            c = np.cross(normals[i], normals[j])
+            if np.linalg.norm(c) < 1e-3:
+                continue
+            c /= np.linalg.norm(c)
+            for c in (c, -c):
+                if np.all(normals @ c >= -0.02) and not any(c @ k > np.cos(np.radians(2)) for k in corners):
+                    corners.append(c)
+    if len(corners) != 3:
+        return None
+    corners = np.array(corners)
+    return corners if np.linalg.det(corners) > 0 else corners[[0, 2, 1]]
+
+
+def largest_gap(crystal, samples=1000):
+    """How far (degrees) a beam direction can lie from the planned zone axes and their symmetry images."""
+    from .texture import laue_group
+    group = laue_group(crystal)[0]
+    v = np.random.default_rng(0).normal(size=(samples, 3))
+    v /= np.linalg.norm(v, axis=1)[:, None]
+    zones = _unit_rows(crystal.orientation_vecs)
+    best = np.max([np.max(v @ g.T @ zones.T, axis=1) for g in group], axis=0)
+    return float(np.degrees(np.arccos(np.clip(best.min(), -1, 1))))
+
+
+def _symmetry_for_plan(cif_path):
+    """What a CIF is planned with: (symmetry analyzer, "all atoms" or "heavy atoms", search range). The range is
+    "auto" (py4DSTEM's range for the point group, which assumes the main axis along c) for the symmetry of all atoms,
+    and the wedge of the group's own mirror planes for the heavy atoms'."""
+    from .texture import crystal_symmetry, laue_group, read_crystal
+    crystal = read_crystal(cif_path)
+    try:
+        analyzer, source = crystal_symmetry(crystal)
+        if source == "heavy atoms":
+            crystal.sendepsic_symmetry = analyzer
+            wedge = symmetry_wedge(laue_group(crystal)[0])
+            if wedge is not None:
+                return analyzer, source, wedge
+            analyzer, source = crystal_symmetry(crystal, heavy=False)
+    except ValueError as err:
+        raise ValueError("%s: %s. Check the CIF, or leave it out of the search." % (os.path.basename(cif_path), err))
+    return analyzer, source, "auto"
+
+
 def plan_crystals(cif_paths, beam_energy_kv, zone_axis_range="auto", k_max=0.7, angle_step_zone_axis=1.0,
                   angle_step_in_plane=1.0, gpu=False):
     """Orientation plans for each CIF. zone_axis_range "auto" takes the range and symmetry from the
-    CIF's point group (py4DSTEM uses pymatgen). A typed range is compared with the one the point
+    CIF's point group (py4DSTEM uses pymatgen). For a structure with an organic cation the point group is also
+    read from the heavy atoms (Pb, I, Br, Cs) and used when it is higher (texture.crystal_symmetry), since a
+    cation written in one orientation would otherwise ask for a search over every direction. The entry's
+    "symmetry_from" says which atoms gave it. A CIF that still needs more than MANY_DIRECTIONS directions is
+    named in a warning. A typed range is compared with the one the point
     group gives, and a range that disagrees is named in a warning; the typed range is then used.
     beam_energy_kv is required: the data files do not store it."""
-    import py4DSTEM
+    from .texture import read_crystal
     crystals = {}
     for cif_path in cif_paths:
         name = os.path.basename(cif_path).split(".")[0]
-        crystal = py4DSTEM.process.diffraction.Crystal.from_CIF(cif_path)
+        analyzer, symmetry_from, full_range = _symmetry_for_plan(cif_path)
+        crystal = read_crystal(cif_path)
         crystal.calculate_structure_factors(k_max)
+        crystal.sendepsic_symmetry = analyzer
         auto_range = None
         if isinstance(zone_axis_range, str) and zone_axis_range == "auto":
-            crystal.orientation_plan(zone_axis_range="auto", angle_step_zone_axis=angle_step_zone_axis,
-                                     angle_step_in_plane=angle_step_in_plane, accel_voltage=beam_energy_kv * 1e3, CUDA=gpu)
+            probe = read_crystal(cif_path)
+            probe.calculate_structure_factors(k_max)
+            with _symmetry_of(analyzer):
+                probe.orientation_plan(zone_axis_range=full_range, angle_step_zone_axis=angle_step_zone_axis,
+                                       angle_step_in_plane=angle_step_in_plane, accel_voltage=beam_energy_kv * 1e3,
+                                       calculate_correlation_array=False, CUDA=False)
+                directions = int(probe.orientation_num_zones)
+                if directions > MANY_DIRECTIONS:
+                    warnings.warn("%s: its point group %s needs %d beam directions, so the search will be slow. A CIF with the "
+                                  "structure's full symmetry needs fewer." % (os.path.basename(cif_path),
+                                                                              analyzer.get_point_group_symbol(), directions))
+                crystal.orientation_plan(zone_axis_range=full_range, angle_step_zone_axis=angle_step_zone_axis,
+                                         angle_step_in_plane=angle_step_in_plane, accel_voltage=beam_energy_kv * 1e3, CUDA=gpu)
             auto_range = used_range = np.asarray(crystal.orientation_zone_axis_range, dtype=float)
         else:
             # the range the point group gives, without the correlation array (cheap)
-            probe = py4DSTEM.process.diffraction.Crystal.from_CIF(cif_path)
+            probe = read_crystal(cif_path)
             probe.calculate_structure_factors(k_max)
-            probe.orientation_plan(zone_axis_range="auto", angle_step_zone_axis=angle_step_zone_axis,
-                                   angle_step_in_plane=angle_step_in_plane, accel_voltage=beam_energy_kv * 1e3,
-                                   calculate_correlation_array=False, CUDA=False)
+            with _symmetry_of(analyzer):
+                probe.orientation_plan(zone_axis_range=full_range, angle_step_zone_axis=angle_step_zone_axis,
+                                       angle_step_in_plane=angle_step_in_plane, accel_voltage=beam_energy_kv * 1e3,
+                                       calculate_correlation_array=False, CUDA=False)
             auto_range = np.asarray(probe.orientation_zone_axis_range, dtype=float)
             if not _same_corners(zone_axis_range, auto_range):
                 warnings.warn("%s: the typed zone_axis_range %s differs from the range of the CIF's point group (%s), %s. "
                               "The typed range is used." % (name, np.asarray(zone_axis_range).tolist(),
                                                             probe.pointgroup.get_point_group_symbol(),
                                                             np.round(auto_range, 3).tolist()))
-            crystal.orientation_plan(zone_axis_range=np.asarray(zone_axis_range), angle_step_zone_axis=angle_step_zone_axis,
-                                     angle_step_in_plane=angle_step_in_plane, accel_voltage=beam_energy_kv * 1e3, CUDA=gpu)
+            with _symmetry_of(analyzer):
+                crystal.orientation_plan(zone_axis_range=np.asarray(zone_axis_range), angle_step_zone_axis=angle_step_zone_axis,
+                                         angle_step_in_plane=angle_step_in_plane, accel_voltage=beam_energy_kv * 1e3, CUDA=gpu)
             used_range = np.asarray(crystal.orientation_zone_axis_range, dtype=float)
         crystals[name] = {"crystal": crystal, "point_group": crystal.pointgroup.get_point_group_symbol(),
+                          "symmetry_from": symmetry_from, "directions": int(crystal.orientation_num_zones),
                           "zone_axis_range": used_range, "auto_zone_axis_range": auto_range}
     return crystals
 
@@ -208,7 +305,8 @@ def run_acom(patterns, q_pixel_size, crystals, beam_energy_kv, layout="list", r_
                     disk_threshold=disk_threshold, relative_to_peak=relative_to_peak if threshold_mode == "relative" else None,
                     min_peak_spacing=min_peak_spacing, max_num_peaks=max_num_peaks, origin=origin,
                     min_number_peaks=min_number_peaks, beam_energy_kv=beam_energy_kv, q_pixel_size=q_pixel_size,
-                    zone_axis_ranges=ranges, point_groups={n: e["point_group"] for n, e in crystals.items()})
+                    zone_axis_ranges=ranges, point_groups={n: e["point_group"] for n, e in crystals.items()},
+                    symmetry_from={n: e.get("symmetry_from", "all atoms") for n, e in crystals.items()})
     return {"orientation_maps": orientation_maps, "image_orientations": image_orientations,
             "disks_per_pattern": disks, "origin_measured": (qx0, qy0), "settings": settings}
 

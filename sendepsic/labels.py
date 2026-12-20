@@ -299,3 +299,257 @@ def cif_library_id(paths):
             h.update(b"<missing>")
         h.update(b"|")
     return h.hexdigest()[:12]
+
+
+# --- reading a sample's components together (label_together) ---
+
+NOT_EXPLAINED = "not explained"
+FACTOR_STEP = 0.001            # grid of the shared q factor (a fifth of the default calibration uncertainty)
+RANDOM_DRAWS = 2000            # random ring sets of the chance test
+
+
+def component_peaks(line, step, crop, prominence=1e-8, num_peaks=3, max_peaks=12, significance=SIGNIFICANT):
+    """The peaks label_together reads from one profile: its num_peaks (3) most prominent peaks, as the Diff,
+    Frequency and Median rules take them, and every further clear peak, up to max_peaks. A clear peak stands
+    `significance` (5) noise levels above its surroundings. Returns fit_peaks' dict with two masks: "clear", and "decides" for the clear ones
+    among the num_peaks most prominent, which decide the component's label."""
+    fp = fit_peaks(line, step, crop, prominence, max_peaks)
+    clear = fp["significance"] >= significance
+    keep = clear | (np.arange(len(clear)) < num_peaks)
+    out = {k: v[keep] for k, v in fp.items()}
+    out["clear"] = clear[keep]
+    out["decides"] = out["clear"] & (np.arange(int(keep.sum())) < num_peaks)
+    return out
+
+
+def ring_tolerance(q, q_error, calibration_uncertainty):
+    """How far a peak may lie from a ring: its own position error and the calibration uncertainty (a fraction
+    of q), added in quadrature."""
+    return np.hypot(np.asarray(q_error, dtype=float), calibration_uncertainty * np.asarray(q, dtype=float))
+
+
+def distinct_rings(q, q_error, weight, spacing):
+    """The distinct rings behind the peaks of several components: the same ring seen in two components is one
+    piece of evidence, not two. From the most significant peak (weight) down, a peak closer than spacing (one
+    profile channel) to a ring already kept is that ring. Returns the indices of the kept peaks."""
+    q = np.asarray(q, dtype=float)
+    kept = []
+    for k in np.argsort(-np.asarray(weight, dtype=float), kind="stable"):
+        if all(abs(q[k] - q[m]) >= spacing for m in kept):
+            kept.append(int(k))
+    return kept
+
+
+def _nearest(values, sorted_refl):
+    """Distance from every value to the nearest entry of a sorted array."""
+    k = np.searchsorted(sorted_refl, values)
+    left = np.abs(values - sorted_refl[np.clip(k - 1, 0, len(sorted_refl) - 1)])
+    right = np.abs(values - sorted_refl[np.clip(k, 0, len(sorted_refl) - 1)])
+    return np.minimum(left, right)
+
+
+def on_rings(q, q_error, reflections, factor, calibration_uncertainty):
+    """Which peaks lie on factor x reflections, each within its ring_tolerance."""
+    q = np.asarray(q, dtype=float)
+    r = np.sort(np.asarray(reflections, dtype=float))
+    if not len(r):
+        return np.zeros(len(q), dtype=bool)
+    return _nearest(q / factor, r) * factor <= ring_tolerance(q, q_error, calibration_uncertainty)
+
+
+def shared_factor(q, q_error, reflections, scale_bound, calibration_uncertainty):
+    """The one q factor (data q = factor x CIF q, within 1 +- scale_bound) that puts the most rings on the
+    structure's reflections; of equal counts, the one with the smallest distances (in tolerances), then the
+    closest to 1. Returns (factor, mask of the rings on the reflections)."""
+    q, e = np.asarray(q, dtype=float), np.asarray(q_error, dtype=float)
+    r = np.sort(np.asarray(reflections, dtype=float))
+    if not len(r) or not len(q):
+        return 1.0, np.zeros(len(q), dtype=bool)
+    factors = _factor_grid(scale_bound)
+    tol = ring_tolerance(q, e, calibration_uncertainty)
+    dist = np.array([_nearest(q / f, r) * f for f in factors]) / tol
+    on = dist <= 1
+    cost = np.sum(np.where(on, dist, 0.0) ** 2, axis=1)
+    best = min(range(len(factors)), key=lambda n: (-on[n].sum(), round(cost[n], 6), abs(factors[n] - 1)))
+    return float(factors[best]), on[best]
+
+
+def _factor_grid(scale_bound):
+    n = int(round(scale_bound / FACTOR_STEP))
+    return 1.0 + FACTOR_STEP * np.arange(-n, n + 1) if n > 0 else np.array([1.0])
+
+
+def random_rings(n_rings, q_lo, q_hi, spacing, draws, rng):
+    """Random ring sets: n_rings positions anywhere in q_lo to q_hi, at least spacing apart."""
+    free = (q_hi - q_lo) - (n_rings - 1) * spacing
+    if free <= 0:
+        raise ValueError("Too many rings for the q range: %d rings at least %.4f 1/Å apart." % (n_rings, spacing))
+    q = np.sort(rng.uniform(0, free, size=(draws, n_rings)), axis=1) + spacing * np.arange(n_rings)
+    return q_lo + q
+
+
+def chance_levels(q, q_error, clear, reflections, scale_bound, calibration_uncertainty, q_range, spacing,
+                  draws=RANDOM_DRAWS, seed=0):
+    """How easily random rings would do as well. q, q_error, clear: the sample's distinct rings, and which of them
+    are clear peaks; reflections: {structure: array of q}.
+
+    Every structure is tested twice, on all rings and on the clear ones alone: weak peaks are evidence when they are
+    real, and only dilute it when they are noise. It takes its own best shared factor each time, on the data and on
+    every random ring set (as many rings, with the same position errors and clear marks in random order), and the
+    better of its two tests counts. Returns {structure: dict}: "explained" of "of" rings in the better test, "used" the
+    rings that test used, "factor" its q factor, "on" the rings on the structure at that factor (of all rings),
+    "chance" the share of random sets explained as well in that test, and "chance_all", which counts every try: the
+    share of random sets for which ANY structure, in either test, reaches a chance that small (the min-P method)."""
+    rng = np.random.default_rng(seed)
+    q, e, clear = np.asarray(q, dtype=float), np.asarray(q_error, dtype=float), np.asarray(clear, dtype=bool)
+    names = [n for n in reflections if len(reflections[n])]
+    n = len(q)
+    sets = random_rings(n, q_range[0], q_range[1], spacing, draws, rng)
+    order = rng.permuted(np.tile(np.arange(n), (draws, 1)), axis=1)
+    tol, marks = ring_tolerance(sets, e[order], calibration_uncertainty), clear[order]
+    two = bool(clear.any() and not clear.all())
+    factors = _factor_grid(scale_bound)
+    out, p_random = {}, []
+    for name in names:
+        r = np.sort(np.asarray(reflections[name], dtype=float))
+        best = np.zeros((2, draws), dtype=int)
+        for f in factors:
+            on = _nearest(sets / f, r) * f <= tol
+            best[0] = np.maximum(best[0], on.sum(axis=1))
+            if two:
+                best[1] = np.maximum(best[1], (on & marks).sum(axis=1))
+        tests = []
+        for k, use in enumerate([np.ones(n, dtype=bool), clear][:2 if two else 1]):
+            f, on = shared_factor(q[use], e[use], r, scale_bound, calibration_uncertainty)
+            tests.append((float((1 + np.sum(best[k] >= on.sum())) / (1 + draws)), k, int(on.sum()), int(use.sum()), f))
+            at_least = np.array([np.sum(best[k] >= m) for m in range(n + 2)])     # random sets with at least m rings
+            p_random.append(at_least[best[k]] / draws)
+        chance, k, explained, of, f = min(tests)
+        out[name] = {"explained": explained, "of": of, "factor": f, "chance": chance,
+                     "used": clear.copy() if k else np.ones(n, dtype=bool),
+                     "on": on_rings(q, e, r, f, calibration_uncertainty)}
+    smallest = np.min(p_random, axis=0) if p_random else np.ones(draws)
+    for name in names:
+        out[name]["chance_all"] = float((1 + np.sum(smallest <= out[name]["chance"] + 1e-12)) / (1 + draws))
+    return out
+
+
+def coverage(q, q_error, reflections, factor, calibration_uncertainty, q_range, points=4000):
+    """For each ring: the share of the q range within its tolerance of factor x reflections, i.e. the chance
+    that a ring placed anywhere would lie on the structure. A structure with many rings covers more."""
+    grid = np.linspace(q_range[0], q_range[1], points)
+    d = _nearest(grid / factor, np.sort(np.asarray(reflections, dtype=float))) * factor
+    tol = ring_tolerance(q, q_error, calibration_uncertainty)
+    return np.array([max(np.mean(d <= t), 1.0 / points) for t in tol])
+
+
+def ring_evidence(cover, on):
+    """How much better a structure explains the sample's rings than rings placed anywhere would be (a natural
+    logarithm). Each ring it explains counts by how unlikely a chance hit is (its coverage); the rings it leaves out
+    count against it, as a mixture of rings of the structure and rings from elsewhere, with the share that fits best."""
+    on = np.asarray(on, dtype=bool)
+    n, k = len(on), int(on.sum())
+    if k == 0:
+        return 0.0
+    value = -float(np.sum(np.log(np.asarray(cover)[on])))
+    return value + (k * np.log(k / n) + (n - k) * np.log(1 - k / n) if k < n else 0.0)
+
+
+def read_together(components, reflections, q_range, spacing, scale_bound=0.05, calibration_uncertainty=0.005,
+                  chance_limit=0.05, min_rings=3, draws=RANDOM_DRAWS, seed=0):
+    """Labels for the components of one sample, read together.
+
+    components: {component: {"q", "q_error", "significance", "clear", "decides"}} (component_peaks; without "decides"
+    every clear peak decides); reflections: {structure:
+    array of q, the CIF's rings}; q_range: where peaks can be found (1/Å); spacing: one profile channel.
+
+    1. The components' peaks give the sample's distinct rings (distinct_rings).
+    2. Every structure takes one shared q factor for the whole sample and counts the rings it explains, once on all
+       rings and once on the clear ones alone.
+    3. A structure is accepted when it explains at least min_rings (3) rings and random rings would do as well in
+       at most chance_limit (5%) of the draws, counting every structure and both tests (chance_levels). The one
+       random rings reach least often is taken first.
+    4. A component gets that label when every clear peak among its most prominent ones ("decides") lies on the
+       structure's rings. A weak peak off the rings, or a further small one, is reported and does not take the label
+       away.
+    5. Another structure that explains a component too, at its own shared factor, leaves it undecided unless the
+       sample's rings are at least 1/chance_limit (20) times likelier under the accepted one. A structure with many
+       rings covers more of the q range, so it would be hit more often by chance; rings a structure leaves out
+       count against it (ring_evidence).
+    6. The components left over are read again on the rings not yet explained.
+    Returns (rows {component: dict}, rounds: a list with every round's test of every structure)."""
+    rows, rounds = {}, []
+    left = [c for c in components if np.any(components[c]["clear"])]
+    tried = dict(reflections)
+    accepted = []
+
+    def on_structure(peaks, name, factor):
+        return on_rings(peaks["q"], peaks["q_error"], reflections[name], factor, calibration_uncertainty)
+
+    def fits(c, name, factor):
+        decides = np.asarray(components[c].get("decides", components[c]["clear"]), dtype=bool)
+        return bool(decides.any() and np.all(on_structure(components[c], name, factor)[decides]))
+
+    while left and tried:
+        q = np.concatenate([components[c]["q"] for c in left])
+        e = np.concatenate([components[c]["q_error"] for c in left])
+        w = np.concatenate([components[c]["significance"] for c in left])
+        k = np.concatenate([np.asarray(components[c]["clear"], dtype=bool) for c in left])
+        new = np.ones(len(q), dtype=bool)
+        for name, f in accepted:                  # rings an accepted structure explains are no new evidence
+            new &= ~on_structure({"q": q, "q_error": e}, name, f)
+        idx = np.flatnonzero(new)
+        rings = idx[distinct_rings(q[idx], e[idx], w[idx], spacing)] if len(idx) else idx
+        if len(rings) < min_rings:
+            rounds.append({"rings": q[rings], "accepted": None, "tests": {},
+                           "reason": "%d distinct ring%s left, at least %d needed" % (len(rings), "" if len(rings) == 1 else "s", min_rings)})
+            break
+        tests = chance_levels(q[rings], e[rings], k[rings], tried, scale_bound, calibration_uncertainty, q_range, spacing, draws, seed)
+        order = sorted(tests, key=lambda n: (tests[n]["chance_all"], tests[n]["chance"], -tests[n]["explained"], len(tried[n])))
+        info = {"rings": q[rings], "tests": tests, "accepted": None, "reason": ""}
+        rounds.append(info)
+        winner, mine = None, []
+        for name in order:
+            t = tests[name]
+            if t["chance_all"] > chance_limit or t["explained"] < min_rings:
+                break
+            mine = [c for c in left if fits(c, name, t["factor"])]
+            if mine:
+                winner = name
+                break
+        if winner is None:
+            best = order[0] if order else None
+            info["reason"] = ("no structure explains the rings better than chance" + ("" if best is None else
+                              ": the best, %s, explains %d of %d, and random rings do as well in %.1f%% of the draws (limit %g%%)"
+                              % (best, tests[best]["explained"], tests[best]["of"], 100 * tests[best]["chance_all"], 100 * chance_limit)))
+            break
+        t = tests[winner]
+        rivals = {c: [] for c in mine}
+        use = t["used"]                           # compared on the rings that decided for the winner
+        base = ring_evidence(coverage(q[rings], e[rings], reflections[winner], t["factor"], calibration_uncertainty, q_range)[use],
+                             t["on"][use])
+        for name in tests:
+            if name == winner or tests[name]["explained"] < min_rings:
+                continue
+            f, on = tests[name]["factor"], tests[name]["on"]
+            cover = coverage(q[rings], e[rings], reflections[name], f, calibration_uncertainty, q_range)
+            tests[name]["ratio"] = float(np.exp(min(ring_evidence(cover[use], on[use]) - base, 700)))     # its evidence over the winner's
+            if tests[name]["ratio"] > chance_limit:
+                for c in mine:
+                    if fits(c, name, f):
+                        rivals[c].append(name)
+        info.update(accepted=winner, rivals=sorted({n for v in rivals.values() for n in v}), components=mine)
+        for c in mine:
+            rows[c] = {"structure": winner, "factor": t["factor"], "rivals": rivals[c], "round": len(rounds)}
+        accepted.append((winner, t["factor"]))
+        left = [c for c in left if c not in mine]
+        tried = {n: r for n, r in tried.items() if n != winner}
+    for c in left:
+        rows[c] = {"structure": None, "factor": np.nan, "rivals": [], "round": None}
+    for c, row in rows.items():
+        if row["structure"] is not None:
+            p = components[c]
+            on = on_structure(p, row["structure"], row["factor"])
+            cover = coverage(p["q"], p["q_error"], reflections[row["structure"]], row["factor"], calibration_uncertainty, q_range)
+            row["own_chance"] = float(np.prod(cover[on]))     # reported: that its own peaks lie there by chance
+    return rows, rounds, accepted
