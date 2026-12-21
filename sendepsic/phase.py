@@ -15,7 +15,8 @@ from .utils import (
 from .runrecord import new_run_dir, RunRecord, recorded
 from .labels import (fit_peaks, first_place, own_reflections, is_lookalike, seen, label_text, cif_library_id,
                      significant_peaks, measured_broadening, fit_q_factor, family_text, scaled_pair, scale_to_peaks,
-                     component_peaks, read_together, on_rings, NO_PHASE, NO_PEAK, NOT_EXPLAINED, SIGNIFICANT, RANDOM_DRAWS)
+                     component_peaks, read_together, on_rings, leading_phase, lead_text, LEAD_GUIDE, NO_PHASE, NO_PEAK,
+                     NOT_EXPLAINED, SIGNIFICANT, RANDOM_DRAWS)
 from .reference import read_au_references, match_reference, au_ring_width
 
 
@@ -814,6 +815,10 @@ class phase_analysis:
         ring_width, au_reference, width_factor: as in label_with_margins ("no crystalline phase"); where the ring
           width is known, a single peak at least width_factor times as broad is left out too.
         draws, seed: the random ring sets.
+        Leading phase (sendepsic.labels.leading_phase): every component the rule reads also gets the phase that
+          leads for it, whatever its label: leading_phase, runner_up, lead (its ring evidence over the runner-up's;
+          for the labeled and the undecided between candidates) and leading_chance (how often random rings do as
+          well as it). The label is not changed: an undecided component stays undecided whatever its lead.
         Saved as labels_together.csv, with every structure's test in labels_together_tests.csv; returns the table."""
         import contextlib, io
         if not hasattr(self, "profile") or not hasattr(self, "cif_files"):
@@ -925,9 +930,16 @@ class phase_analysis:
                            q_factor=r["factor"], peaks_on_rings=int(on.sum()), own_chance=r["own_chance"],
                            sample_rings=t["of"], rings_explained=t["explained"], chance=t["chance_all"],
                            round=r["round"])
+            for row in mine:                      # the leading phase, beside the label (which it does not change)
+                if row["component"] in comps:
+                    row.update(leading_phase(comps[row["component"]], found[row["component"]], rounds, reflections,
+                                             calibration_uncertainty))
+                    if not row["leading_phase"]:
+                        row["reason"] = "; ".join([x for x in (row.get("reason"), "no leading phase: no candidate holds its "
+                                                               "deciding peaks at the sample's shared q factors") if x])
             rows += mine
         columns = ["sample", "sample_name", "component", "fit_id", "cif_library", "frequency_label", "status", "label",
-                   "candidates", "reason", "q_factor", "peaks", "clear_peaks", "peaks_on_rings", "own_chance",
+                   "candidates", "leading_phase", "runner_up", "lead", "leading_chance", "reason", "q_factor", "peaks", "clear_peaks", "peaks_on_rings", "own_chance",
                    "rings_explained", "sample_rings", "chance", "round", "peaks_q", "peaks_error", "peaks_significance"]
         table = pd.DataFrame(rows, columns=columns)
         self.together_labels = table
@@ -1799,14 +1811,23 @@ class phase_analysis:
                           f"{100 * st['calibration_uncertainty']:g}% of q"
                           + f". CIF library `{st['cif_library']}`. Full tables: labels_together.csv, labels_together_tests.csv.")
             report.append("- " + "; ".join("%s: %d" % (k, v) for k, v in t["status"].value_counts().items()))
-            headers = ["Sample", "Component", "Label", "Frequency Label (Today)", "q Factor", "Own Peaks on Rings", "Sample Rings Explained",
-                       "Chance", "Why"]
+            if "leading_phase" in t.columns:
+                report.append("Leading phase: for every component the rule reads, the phase that leads, whatever its label. Among "
+                              "candidates, the leader has the most ring evidence, and its lead is that evidence over the "
+                              "runner-up's (a label needs %g×). Where no structure beats chance, the leader is the structure "
+                              "random rings match least often among those that hold the component's peaks. The label is not "
+                              "changed. A lead is a hint, not a label" % (1 / st["chance_limit"])
+                              + (": " + LEAD_GUIDE if LEAD_GUIDE else ".") + " No leader can be right when the right CIF "
+                              "is not among the candidates.")
+            headers = ["Sample", "Component", "Label", "Leading Phase", "Frequency Label (Today)", "q Factor", "Own Peaks on Rings",
+                       "Sample Rings Explained", "Chance", "Why"]
             lines_ = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
             for _, r in t.iterrows():
                 fitted = np.isfinite(r["q_factor"]) if isinstance(r["q_factor"], (int, float)) else False
                 lines_.append("| " + " | ".join([
-                    str(r["sample_name"]), str(r["component"]), str(r["label"]), cell(r["frequency_label"]),
-                    "%.3f" % r["q_factor"] if fitted else "-",
+                    str(r["sample_name"]), str(r["component"]), str(r["label"]),
+                    lead_text(r.get("leading_phase"), r.get("runner_up"), r.get("lead"), r.get("leading_chance"), r["status"]),
+                    cell(r["frequency_label"]), "%.3f" % r["q_factor"] if fitted else "-",
                     "%d of %d" % (r["peaks_on_rings"], r["peaks"]) if fitted else "-",
                     "%d of %d" % (r["rings_explained"], r["sample_rings"]) if fitted else "-",
                     "%.1f%%" % (100 * r["chance"]) if fitted else "-", cell(r["reason"])]) + " |")
