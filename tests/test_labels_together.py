@@ -1,4 +1,5 @@
-"""Checks for the seventeenth batch: labels read from all components of a sample together, and four fixes.
+"""Checks for the seventeenth batch: labels read from all components of a sample together, and four fixes; and for
+the eighteenth: the leading phase beside each label.
 
 Run with:  python tests/test_labels_together.py
 The rule (sendepsic.labels.read_together, phase_analysis.label_together) on planted rings and planted scans, its use in
@@ -27,7 +28,7 @@ sys.path.insert(0, HERE)
 from sendepsic import acom, guarantees, labels, synthetic, texture
 from sendepsic.compare import sample_contrasts
 from sendepsic.phase import phase_analysis
-from sendepsic.synthesis import component_labels
+from sendepsic.synthesis import component_labels, component_leaders
 
 STEP, RANGE = 0.01, (0.16, 0.73)
 A = np.sqrt([1, 2, 3, 4, 5, 6, 8, 9]) / 4.0        # simple cubic, a = 4 Å
@@ -168,8 +169,8 @@ def check_planted_profiles(tmp):
     assert step["resolved"]["status_counts"]["labeled"] == 5 and step["resolved"]["min_rings"] == 3
     c = quiet(pa.control_report, "film", "A", label_rule="together")
     assert len(c) == 5 and c["label_absent"].all()
-    text = quiet(pa.generate_report) if hasattr(pa, "generate_report") else ""
-    assert not text or "Labels from All Components Together" in text
+    text = quiet(pa.summary_report)
+    assert "Labels from All Components Together" in text
     for bad in (dict(num_peaks=0), dict(min_rings=0)):
         try:
             quiet(pa.label_together, **bad)
@@ -181,6 +182,77 @@ def check_planted_profiles(tmp):
     assert rows[(0, "LV1")] == ("A", ["A"], "labels read together") and rows[(0, "LV6")][1] == []
     names = ["run_2D_DP_sub_index_1_LV%d_clustering" % k for k in (1, 6)]
     assert texture.labels_from_margins(pa.run_path("labels_together.csv"), names) == {names[0]: "A"}
+
+
+def _test(chance, ratio=np.nan, explained=5, factor=1.0):
+    return {"chance_all": chance, "chance": chance, "explained": explained, "factor": factor, "ratio": ratio}
+
+
+def check_leader_by_evidence(tmp):
+    """Among candidates the leader has the most ring evidence, which need not be the structure accepted first; the
+    lead is its evidence over the runner-up's; a structure that does not hold the deciding peaks is not counted."""
+    peaks = comp(A[0], A[3], A[5])
+    refl = {"X": A, "Y": A, "Z": A, "W": B}
+    tests = {"X": _test(0.01), "Y": _test(0.02, ratio=2.0), "Z": _test(0.03, ratio=0.01), "W": _test(0.04, ratio=5.0)}
+    lp = labels.leading_phase(peaks, {"structure": "X", "rivals": ["Y"], "round": 1}, [{"tests": tests}], refl)
+    assert (lp["leading_phase"], lp["runner_up"], lp["lead"], lp["leading_chance"]) == ("Y", "X", 2.0, 0.02), lp
+    lp = labels.leading_phase(peaks, {"structure": "X", "rivals": [], "round": 1}, [{"tests": dict(tests, Y=_test(0.02, 0.04))}], refl)
+    assert (lp["leading_phase"], lp["runner_up"]) == ("X", "Y") and np.isclose(lp["lead"], 25.0), lp     # W holds no peak
+    lp = labels.leading_phase(peaks, {"structure": "X", "rivals": [], "round": 1}, [{"tests": {"X": _test(0.01), "W": _test(0.2, 5.0)}}], refl)
+    assert lp["leading_phase"] == "X" and lp["runner_up"] == "" and np.isinf(lp["lead"]), lp
+
+
+def check_leader_without_label(tmp):
+    """Not explained, or no structure beats chance: the structure random rings match least often among those that
+    hold the deciding peaks, from the last round with a test; none holds them: no leader."""
+    peaks = comp(A[0], A[3], A[5])
+    refl = {"X": A, "Y": A, "W": B}
+    rounds = [{"tests": {"X": _test(0.3), "Y": _test(0.2), "W": _test(0.01)}}, {"tests": {}}]
+    lp = labels.leading_phase(peaks, {"structure": None, "rivals": [], "round": None}, rounds, refl)
+    assert (lp["leading_phase"], lp["runner_up"], lp["leading_chance"]) == ("Y", "X", 0.2) and np.isnan(lp["lead"]), lp
+    lp = labels.leading_phase(peaks, {"structure": None, "rivals": [], "round": None}, [{"tests": {"W": _test(0.01)}}], refl)
+    assert lp["leading_phase"] == "" and np.isnan(lp["leading_chance"]), lp
+    assert labels.lead_text("Y", "X", np.nan, 0.2, "undecided") == "Y; random rings do as well in 20% of the draws"
+    assert labels.lead_text("X", "Y", 25.0, 0.01, "labeled") == "X (25× ahead of Y)"
+    assert labels.lead_text("Y", "X", 2.0, 0.02, "undecided") == "Y, 2.0× ahead of X"
+    assert labels.lead_text(np.nan, "", np.nan, np.nan, "undecided") == "-"
+
+
+def check_lookalike_lead(tmp):
+    """A look-alike (the same rings 2% off) leaves the label undecided, and the lead says it is a coin flip."""
+    comps = {"LV%d" % (k + 1): comp(A[k], A[(k + 3) % 8], A[(k + 1) % 8]) for k in range(6)}
+    refl = {"A": A, "A_2pct": A / 1.02, "B": B}
+    rows, rounds, _ = read(comps, refl)
+    for c, p in comps.items():
+        lp = labels.leading_phase(p, rows[c], rounds, refl)
+        assert rows[c]["rivals"] and lp["leading_phase"] in ("A", "A_2pct") and lp["lead"] < 1.5, (c, lp)
+
+
+def check_leader_in_tables(tmp):
+    """label_together's table, report and the synthesis carry the leader; the labels do not change."""
+    data = os.path.join(tmp, "data_lead")
+    guarantees.write_planted_data(data)
+    cif_dir = os.path.join(data, "cif")
+    profiles, truth = guarantees.few_ring_profiles()
+    pa = quiet(phase_analysis, output_dir=os.path.join(tmp, "lead"))
+    quiet(pa.phase_matching_initialization, str_path=[os.path.join(cif_dir, n + ".cif") for n in ("A", "B", "A_2pct")],
+          target_structures=["A", "B", "A_2pct"], profile=profiles, num_comp=len(profiles), num_sub=1,
+          crop_q=[0.15, guarantees.Q_RANGE[1]], profile_step=STEP, sample_names=["film"], fit_id="fit1")
+    t = quiet(pa.label_together, ring_width=guarantees.PLANTED_RING_WIDTH)
+    for col in ("leading_phase", "runner_up", "lead", "leading_chance"):
+        assert col in t.columns, col
+    saved = pd.read_csv(pa.run_path("labels_together.csv"))
+    assert list(saved["label"]) == list(t["label"])
+    undecided = t[t["status"] == "undecided"]
+    assert len(undecided) == 5 and set(undecided["leading_phase"]) <= {"A", "A_2pct"}, t[["label", "leading_phase", "lead"]]
+    assert (undecided["label"] == "undecided between A and A_2pct").all() and (undecided["lead"] < 1.5).all()
+    for _, r in t[t["status"] == "not explained"].iterrows():
+        assert r["leading_phase"] or "no leading phase" in r["reason"], r["reason"]
+    text = quiet(pa.summary_report)
+    assert "Leading Phase" in text and "53%" in text and "ahead of" in text, text[-3000:]
+    leaders = component_leaders(pa)
+    assert leaders[(0, "LV1")][0] in ("A", "A_2pct") and "ahead of" in leaders[(0, "LV1")][1], leaders
+    assert component_leaders(pa, "margins") == {}
 
 
 def check_one_sample_contrasts(tmp):
@@ -280,7 +352,8 @@ def check_heavy_atom_symmetry(tmp):
 
 CHECKS = [check_three_peaks, check_distinct_rings, check_few_rings_labeled, check_weak_and_clear_peaks_off, check_rivals,
           check_two_phases, check_two_rings_are_too_few, check_random_rings, check_planted_profiles, check_one_sample_contrasts,
-          check_too_large_areas, check_old_area_names, check_heavy_atom_symmetry]
+          check_too_large_areas, check_old_area_names, check_heavy_atom_symmetry, check_leader_by_evidence,
+          check_leader_without_label, check_lookalike_lead, check_leader_in_tables]
 
 
 if __name__ == "__main__":
