@@ -33,6 +33,7 @@ from .utils import (
 )
 from .feature_extract import feature_extract
 from .runrecord import new_run_dir, RunRecord, recorded
+from .patterns import PatternList, flush_all
 from .reference import read_au_references, reference_spread, match_reference
 from .masks import RULES as MASK_RULES, component_masks, describe_rule, weak_pattern_values as _weak_measure_values
 from .compare import (input_identity, fit_identity, t_interval, sample_contrasts as _sample_contrasts, main_ring,
@@ -2264,7 +2265,10 @@ class radial_profile_analysis():
         cut_too_large: an area whose filled outline covers more than this share of its scan is left out of every
         average, and listed (printed, in too_large_areas and in the run record). Default 2/3 (owner, 20 Dec 2026):
         DBSCAN joins a dense mask into one area over nearly the whole scan, which is not one crystal. None keeps
-        every area. The per-scan table's fractions come from the masks and are not changed."""
+        every area. The per-scan table's fractions come from the masks and are not changed.
+
+        The areas' patterns (virtual_4D) go to area_patterns.h5 in the run folder after every scan, so memory does not
+        grow with the number of scans; dp_storage[key] still reads like the list it was (see sendepsic.patterns)."""
         if self.global_save:
             save_figure = True        
 
@@ -2283,6 +2287,9 @@ class radial_profile_analysis():
         self.mean_rmp = {}
         self.num_pixel = {}
         self.dp_storage = {}
+        pattern_file = self.run_path("area_patterns.h5")
+        if os.path.exists(pattern_file):       # the patterns of an earlier call of this step
+            os.remove(pattern_file)
         self.dp_num_pixel = {}
         self.dp_mask_pixel = {}
         self.dp_source = {}
@@ -2310,7 +2317,8 @@ class radial_profile_analysis():
                 self.num_pixel['sub_index_%d_LV%d'%(s+1, i+1)] = 0
 
             for i in range(self.num_comp):
-                self.dp_storage['sub_index_%d_LV%d'%(s+1, i+1)] = []
+                key = 'sub_index_%d_LV%d'%(s+1, i+1)
+                self.dp_storage[key] = PatternList(pattern_file, key)
                 # pixels summed into each saved pattern (its outline) and the area's mask pixels
                 self.dp_num_pixel['sub_index_%d_LV%d'%(s+1, i+1)] = []
                 self.dp_mask_pixel['sub_index_%d_LV%d'%(s+1, i+1)] = []
@@ -2489,6 +2497,7 @@ class radial_profile_analysis():
                 self.sub_pos_pixel.append(self.data_pos_pixel)
                 if virtual_4D:
                     del dataset, data4d
+                    flush_all(self.dp_storage)
                 import gc
                 gc.collect()
             self.num_lv_pixel_split.append(self.sub_num_pixel)
@@ -2501,7 +2510,8 @@ class radial_profile_analysis():
             self.run_record.resolve(cluster_settings_per_scan=self.cluster_settings_per_scan,
                                     failed_outlines=self.failed_outlines,
                                     cut_too_large=cut_too_large, too_large_areas=self.too_large_areas,
-                                    areas_per_component={k: v for k, v in self.num_areas.items()})
+                                    areas_per_component={k: v for k, v in self.num_areas.items()},
+                                    pattern_file=os.path.basename(pattern_file) if os.path.exists(pattern_file) else None)
 
 
     def scattering_range_of_interest(self, profile_type="variance", str_name=None, fill_width=0.1, height=None, width=None, threshold=None, distance=None, prominence=0.001, save_figure=False):
@@ -4436,7 +4446,8 @@ class radial_profile_analysis():
         return state
 
     def save_state(self, filepath):
-        """Pickles the object state to a file for downstream cross-analysis."""
+        """Pickles the object state to a file for downstream cross-analysis. The area patterns stay in area_patterns.h5
+        in the run folder; the state holds only where they are."""
         import pickle
         with open(filepath, 'wb') as f:
             pickle.dump(self, f)

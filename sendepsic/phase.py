@@ -98,13 +98,17 @@ class phase_analysis:
         else:
             print("Default figure save path cleared. Figures will display in notebook.")
     def phase_matching_initialization(self, str_path, target_structures, profile, num_comp, num_sub=1, crop=None, color_rep=None,
-                                      crop_q=None, profile_step=None, sample_names=None, fit_id=None):
+                                      crop_q=None, profile_step=None, sample_names=None, fit_id=None, absent=None):
         """crop: [start, end] in profile indices. crop_q: [start, end] in 1/Å instead, turned into
         indices with profile_step, the step stored in the profile file (1/Å per index).
         The candidate CIFs (those of target_structures) are one library: its ID, from the files' names and
         contents, goes in the run record and in every label table. sample_names (one per sample, e.g. the
         radial run's subfolders) and fit_id (the NMF fit that made the profiles) are carried into the label
-        tables; read_profile_info(signal) gives both from a profile file that recorded them."""
+        tables; read_profile_info(signal) gives both from a profile file that recorded them.
+        absent: what a sample cannot hold, from how it was made: {sample name or "SI#": structure or list of them}, e.g.
+        {"ctrl-20": "BA_n=2"}. The structure stays in the library and is scored like the others, but it cannot be that
+        sample's label in any rule. Every label table says what the label would be without the declaration
+        (label_if_allowed), and control_report() counts those. Other samples' labels do not change."""
         self.profile_step = profile_step
         self.crop_q = crop_q
         if crop_q is not None:
@@ -139,10 +143,12 @@ class phase_analysis:
             raise ValueError("sample_names has %d names for %d samples" % (len(sample_names), num_sub))
         self.sample_names = list(sample_names) if sample_names is not None else ["SI%d" % (i + 1) for i in range(num_sub)]
         self.fit_id = fit_id
+        self.absent = self._read_absent(absent)
+        self.match_results_if_allowed = {}
         self._simulated = {}
         if getattr(self, "run_record", None) is not None and getattr(self, "_record_depth", 1) <= 1:
             self.run_record.resolve(cif_library=self.cif_library_id, cif_files=[os.path.basename(a) for a in self.cif_files],
-                                    sample_names=self.sample_names, fit_id=fit_id)
+                                    sample_names=self.sample_names, fit_id=fit_id, declared_absent=self.absent)
 
         if color_rep != None:
             self.color_rep = color_rep
@@ -156,6 +162,73 @@ class phase_analysis:
             print("Plotting may not work.")
 
         self.experimental_cols = [f'LV{i}' for i in range(1, self.num_comp+1)]
+
+    def _read_absent(self, absent):
+        """The declaration as {"SI#": [structures]}, its samples and structures checked."""
+        out = {}
+        for sample, names in (absent or {}).items():
+            names = [names] if isinstance(names, str) else list(names)
+            unknown = [n for n in names if n not in self.target_structures]
+            if unknown:
+                raise ValueError("absent: %s not among the candidate structures %s" % (unknown, self.target_structures))
+            places = [i for i, n in enumerate(self.sample_names) if sample in (n, "SI%d" % (i + 1))]
+            if not places:
+                raise ValueError("absent: unknown sample %r; the samples are %s" % (sample, self.sample_names))
+            for i in places:
+                mine = out.setdefault("SI%d" % (i + 1), [])
+                mine += [n for n in names if n not in mine]
+        for sample, names in out.items():
+            if set(names) >= set(self.target_structures):
+                raise ValueError("absent: every candidate structure is declared absent in %s" % sample)
+        return out
+
+    def _allowed(self, i):
+        """The structures that can be a label in sample i (from 0): the candidates not declared absent there."""
+        gone = getattr(self, "absent", {}).get("SI%d" % (i + 1), ())
+        return [n for n in self.target_structures if n not in gone]
+
+    def _labels_if_allowed(self, method, call):
+        """The labels the same rule gives with nothing declared absent, for the samples with a declaration:
+        {(sample, component): (label, status, candidates)}. method: the label method; call: its arguments."""
+        if not getattr(self, "absent", None):
+            return {}
+        declared, self.absent = self.absent, {}
+        try:
+            t = getattr(self, method)(**dict(call, save=False))
+        finally:
+            self.absent = declared
+        return {(r["sample"], r["component"]): (r["label"], r["status"], r["candidates"])
+                for _, r in t.iterrows() if r["sample"] in declared}
+
+    def _add_if_allowed(self, table, without):
+        """The label table with declared_absent, label_if_allowed, status_if_allowed and candidates_if_allowed (only
+        when something is declared absent, so that a table without a declaration is what it was)."""
+        if not getattr(self, "absent", None):
+            return table
+        keys = list(zip(table["sample"], table["component"]))
+        table["declared_absent"] = [", ".join(self.absent.get(s, [])) for s, _ in keys]
+        for n, column in enumerate(("label_if_allowed", "status_if_allowed", "candidates_if_allowed")):
+            table[column] = [without[k][n] if k in without else "" for k in keys]
+        return table
+
+    def winners_if_allowed(self):
+        """What the Diff, Frequency and Median rules would label in the samples with a declared-absent structure, had
+        nothing been declared: {"SI#": {"LV#": {"diff", "frequency", "median"}}}."""
+        out = {}
+        for sample, runs in getattr(self, "match_results_if_allowed", {}).items():
+            out[sample] = {}
+            for lv in self.experimental_cols:
+                tables = [run[2][run[2]["LV"] == lv] for run in runs]
+                first = [str(v) for t in tables for v in t.loc[t["Rank (reciprocal distance)"] == 1, "Structure"]]
+                every = pd.concat(tables, ignore_index=True)
+                every["SAD Score"] = pd.to_numeric(every["SAD Score"].replace("inf", np.inf))
+                medians = every.groupby("Structure")["SAD Score"].median().sort_values(ascending=True)
+                best = tables[self.diff_best_index] if getattr(self, "diff_best_index", None) is not None else None
+                out[sample][lv] = {
+                    "diff": None if best is None else str(best.loc[best["Rank (reciprocal distance)"] == 1, "Structure"].iloc[0]),
+                    "frequency": Counter(first).most_common(1)[0][0] if first else None,
+                    "median": medians.index[0] if len(medians) else None}
+        return out
 
     def profile_comparison(self, profile_k_step, max_num_peaks=3, ylim=None, line_color=None, show_legend=True, save_path=None):
         base_dir = self._default_figure_save_path if self._default_figure_save_path is not None else (getattr(self, 'run_dir', None) or os.getcwd() if self.global_save else None)
@@ -273,6 +346,45 @@ class phase_analysis:
 
             k+=self.num_comp        
 
+    @staticmethod
+    def _ranked(i, results_mmad_subset, num_good_match):
+        """One parameter set's scores of sample i as (the num_good_match best structures of every component, the full
+        ranking table); equal scores share a rank."""
+        table_data = []
+        good_match = []
+        for lv_name, ranked_matches in results_mmad_subset.items():
+            prev_mmad_score = 0
+            prev_rank = 0
+            three_kind = 1
+            for rm, match in enumerate(ranked_matches):
+                same_rank_flag = False
+                mmad_score_str = f"{match['mmad_score']:.6f}" if match['mmad_score'] != float('inf') else "inf"
+
+                if rm != 0:
+                    if mmad_score_str != "inf" and prev_mmad_score != "inf" and float(mmad_score_str) == float(prev_mmad_score):
+                        same_rank_flag = True
+
+                table_data.append({
+                    "Sub Index": "SI%d"%(i+1),
+                    "LV": lv_name,
+                    "Rank (reciprocal distance)": prev_rank if same_rank_flag else rm+1,
+                    "Structure": match['simulation'],
+                    "SAD Score": mmad_score_str,
+                })
+
+                prev_mmad_score = mmad_score_str
+
+                if same_rank_flag:
+                    prev_rank = prev_rank
+                else:
+                    prev_rank = rm+1
+
+                if rm < num_good_match:
+                    good_match.append(["SI%d"%(i+1), lv_name, match['simulation'], mmad_score_str])
+
+        df_summary = pd.DataFrame(table_data)
+        return good_match, df_summary
+
     def MMAD_matching(self, profile_step_list, 
                       profile_prominence,
                       max_num_peaks, 
@@ -314,6 +426,7 @@ class phase_analysis:
 
         
         results = []
+        self.match_results_if_allowed = {}
         k = 0
         for i in range(self.num_sub):
             result_sub = []
@@ -368,43 +481,14 @@ class phase_analysis:
                                                         target_structures=self.target_structures)
 
                         # Leave only good match results
-                        table_data = []
-                        good_match = []
-                        # print(scale, scale_xrd, broadening)
-                        for lv_name, ranked_matches in results_mmad_subset.items():
-                            prev_mmad_score = 0
-                            prev_rank = 0
-                            three_kind = 1
-                            for rm, match in enumerate(ranked_matches):
-                                same_rank_flag = False
-                                mmad_score_str = f"{match['mmad_score']:.6f}" if match['mmad_score'] != float('inf') else "inf"
-
-                                if rm != 0:
-                                    if mmad_score_str != "inf" and prev_mmad_score != "inf" and float(mmad_score_str) == float(prev_mmad_score):
-                                        same_rank_flag = True
-
-                                table_data.append({
-                                    "Sub Index": "SI%d"%(i+1),
-                                    "LV": lv_name,
-                                    "Rank (reciprocal distance)": prev_rank if same_rank_flag else rm+1,
-                                    "Structure": match['simulation'],
-                                    "SAD Score": mmad_score_str,
-                                })
-
-                                prev_mmad_score = mmad_score_str
-
-                                if same_rank_flag:
-                                    prev_rank = prev_rank
-                                else:
-                                    prev_rank = rm+1
-
-                                if rm < num_good_match:
-                                    # print(lv_name, match['simulation'], mmad_score_str)
-                                    good_match.append(["SI%d"%(i+1), lv_name, match['simulation'], mmad_score_str])
-
-                        df_summary = pd.DataFrame(table_data)
+                        allowed = self._allowed(i)
+                        good_match, df_summary = self._ranked(i, {lv: [m for m in ms if m['simulation'] in allowed]
+                                                                  for lv, ms in results_mmad_subset.items()}, num_good_match)
                         parameters = [scale, scale_xrd, broadening, prominence_xrd]
                         result_sub.append([parameters, good_match, df_summary])
+                        if len(allowed) < len(self.target_structures):   # the ranking had nothing been declared absent
+                            self.match_results_if_allowed.setdefault("SI%d" % (i+1), []).append(
+                                [parameters, *self._ranked(i, results_mmad_subset, num_good_match)])
             
             results.append(result_sub)
             k += self.num_comp
@@ -412,18 +496,22 @@ class phase_analysis:
         self.match_results = results
 
         # the full score table of every parameter set, not only the winners
-        tables = []
-        for i, result_sub in enumerate(results):
-            for r_idx, (params, good, df) in enumerate(result_sub):
-                d = df.copy()
-                d.insert(0, "Parameter Set", r_idx + 1)
-                d["Profile Step"], d["XRD Step"], d["Broadening"], d["XRD Prominence"] = params
-                tables.append(d)
-        self.score_table = pd.concat(tables, ignore_index=True) if tables else pd.DataFrame()
+        def score_table(runs_per_sample):
+            tables = []
+            for result_sub in runs_per_sample:
+                for r_idx, (params, good, df) in enumerate(result_sub):
+                    d = df.copy()
+                    d.insert(0, "Parameter Set", r_idx + 1)
+                    d["Profile Step"], d["XRD Step"], d["Broadening"], d["XRD Prominence"] = params
+                    tables.append(d)
+            return pd.concat(tables, ignore_index=True) if tables else pd.DataFrame()
+        self.score_table = score_table(results)
         if getattr(self, "run_dir", None):
             self.score_table.to_csv(self.run_path("mmad_scores.csv"), index=False)
             if getattr(self, "_record_depth", 1) <= 1:
                 self.run_record.resolve(score_table="mmad_scores.csv", score_rows=len(self.score_table))
+            if self.match_results_if_allowed:      # the same scores with the declared-absent structures ranked too
+                score_table(self.match_results_if_allowed.values()).to_csv(self.run_path("mmad_scores_if_allowed.csv"), index=False)
 
     def lookalike_report(self, pairs=None, tolerance=None, broadening=None, xrd_step=None, xrd_prominence=None,
                          profile_prominence=0.01, max_profile_peaks=12, min_intensity=0.05):
@@ -508,6 +596,8 @@ class phase_analysis:
             mine = self.lookalike[self.lookalike["only_in"] == label]
             for pair, g in mine.groupby("pair"):
                 other = [x for x in pair.split(" / ") if x != label]
+                if other and other[0] in getattr(self, "absent", {}).get(comp.split()[0], ()):
+                    continue                       # declared absent in this sample: not a structure to tell apart
                 seen = g[g[comp]]
                 rows.append({"component": comp, "label": label, "against": other[0] if other else "",
                              "reflections_only_in_label": len(g), "seen": len(seen),
@@ -556,7 +646,10 @@ class phase_analysis:
           batch's test.
         family_tolerance: a component whose significant peaks are orders of one reflection, within each
           peak's error plus this (default half a profile bin), is flagged in reflection_family.
+        A structure declared absent in a sample (phase_matching_initialization) cannot be its label or a candidate
+        there; label_if_allowed says what the label would be without the declaration.
         Saved as labels_with_margins.csv; returns the table."""
+        call = {k: v for k, v in locals().items() if k != "self"}
         import io, contextlib
         if not hasattr(self, "match_results"):
             raise ValueError("Run MMAD_matching first: the rule uses the settings it screened.")
@@ -581,6 +674,7 @@ class phase_analysis:
             width_source = "Au scan %s" % os.path.basename(ref["file"])
         else:
             width_source = "not given: the no-crystalline-phase test is not applied"
+        without = self._labels_if_allowed("label_with_margins", call)
         targets = list(self.target_structures)
         screened = [tuple(r[0]) for r in self.match_results[0]]
         if broadening == "screened":
@@ -639,6 +733,7 @@ class phase_analysis:
 
         rows = []
         for i in range(self.num_sub):
+            targets = self._allowed(i)            # what this sample can hold
             for lv in range(self.num_comp):
                 line = np.asarray(self.profile[i * self.num_comp + lv], dtype=float)
                 comp = "LV%d" % (lv + 1)
@@ -773,7 +868,7 @@ class phase_analysis:
                            own_reflections_seen="; ".join("against %s: %s" % (y, ", ".join("%.3f" % q for q in v) or "none")
                                                           for y, v in own_seen.items()))
                 rows.append(row)
-        table = pd.DataFrame(rows)
+        table = self._add_if_allowed(pd.DataFrame(rows), without)
         self.margin_labels = table
         self.margin_settings = {"peaks": peaks, "broadening": broadening, "significance": significance,
                                 "max_peaks": max_peaks, "settings": len(settings),
@@ -819,7 +914,10 @@ class phase_analysis:
           leads for it, whatever its label: leading_phase, runner_up, lead (its ring evidence over the runner-up's;
           for the labeled and the undecided between candidates) and leading_chance (how often random rings do as
           well as it). The label is not changed: an undecided component stays undecided whatever its lead.
+        A structure declared absent in a sample (phase_matching_initialization) is not tested there, so it is neither its
+        label nor its leading phase; label_if_allowed says what the label would be without the declaration.
         Saved as labels_together.csv, with every structure's test in labels_together_tests.csv; returns the table."""
+        call = {k: v for k, v in locals().items() if k != "self"}
         import contextlib, io
         if not hasattr(self, "profile") or not hasattr(self, "cif_files"):
             raise ValueError("Run phase_matching_initialization first.")
@@ -853,8 +951,12 @@ class phase_analysis:
         if not reflections:
             raise ValueError("None of the candidate structures has a ring in the crop.")
 
-        rows, tests = [], []
+        without = self._labels_if_allowed("label_together", call)
+        rows, tests, in_library = [], [], reflections
         for i in range(self.num_sub):
+            reflections = {n: r for n, r in in_library.items() if n in self._allowed(i)}
+            if not reflections:
+                raise ValueError("No candidate structure left with a ring in the crop for %s." % self.sample_names[i])
             sample, sample_name = "SI%d" % (i + 1), self.sample_names[i]
             mine, comps = [], {}
             for lv in range(self.num_comp):
@@ -941,7 +1043,7 @@ class phase_analysis:
         columns = ["sample", "sample_name", "component", "fit_id", "cif_library", "frequency_label", "status", "label",
                    "candidates", "leading_phase", "runner_up", "lead", "leading_chance", "reason", "q_factor", "peaks", "clear_peaks", "peaks_on_rings", "own_chance",
                    "rings_explained", "sample_rings", "chance", "round", "peaks_q", "peaks_error", "peaks_significance"]
-        table = pd.DataFrame(rows, columns=columns)
+        table = self._add_if_allowed(pd.DataFrame(rows, columns=columns), without)
         self.together_labels = table
         self.together_tests = pd.DataFrame(tests, columns=[
             "sample", "sample_name", "fit_id", "round", "structure", "cif_rings", "rings", "explained", "q_factor", "chance",
@@ -960,36 +1062,55 @@ class phase_analysis:
                                         status_counts=table["status"].value_counts().to_dict(), **self.together_settings)
         return table
 
-    def control_report(self, control, absent, label_rule="margins", save=True):
+    def control_report(self, control=None, absent=None, label_rule="margins", save=True):
         """On declared control sample(s), every component whose label, or the structures that can come first,
         include a structure declared absent there; with today's Frequency label beside it.
         control: sample name(s) (sample_names) or "SI#" label(s); absent: structure name(s). label_rule: "margins"
-        (label_with_margins) or "together" (label_together)."""
+        (label_with_margins) or "together" (label_together).
+        Without control and absent, the declaration given to phase_matching_initialization is used. Where a sample has
+        that declaration, the report shows what the rules would say without it (today_label, label, candidates), how
+        often the absent structure would have been named, and label_now, the label with the declaration."""
         table_of = {"margins": ("margin_labels", "label_with_margins"), "together": ("together_labels", "label_together")}
         if label_rule not in table_of:
             raise ValueError("label_rule: 'margins' or 'together'")
         if not hasattr(self, table_of[label_rule][0]):
             raise ValueError("Run %s first." % table_of[label_rule][1])
+        declared = getattr(self, "absent", {})
+        if control is None and absent is None:
+            if not declared:
+                raise ValueError("Give control and absent, or declare absent structures in phase_matching_initialization.")
+            control = list(declared)
+        elif control is None or absent is None:
+            raise ValueError("Give both control and absent, or neither (the declaration is used then).")
         control = [control] if isinstance(control, str) else list(control)
-        absent = [absent] if isinstance(absent, str) else list(absent)
+        given = None if absent is None else [absent] if isinstance(absent, str) else list(absent)
         t = getattr(self, table_of[label_rule][0])
         unknown = [c for c in control if c not in set(t["sample"]) | set(t["sample_name"])]
         if unknown:
             raise ValueError("unknown control sample(s) %s; the samples are %s" % (unknown, list(t["sample_name"].unique())))
         mine = t[t["sample"].isin(control) | t["sample_name"].isin(control)]
+        undeclared = self.winners_if_allowed()
         rows = []
         for _, r in mine.iterrows():
-            cands = [c for c in str(r.get("candidates", "")).split(", ") if c]
-            today = r.get("frequency_label")
-            if today in absent or any(a in cands for a in absent):
+            gone = given if given is not None else declared.get(r["sample"], [])
+            without = r["sample"] in declared and "label_if_allowed" in t.columns
+            of = (lambda c: r[c + "_if_allowed"]) if without else (lambda c: r.get(c, ""))
+            today = undeclared.get(r["sample"], {}).get(r["component"], {}).get("frequency") if without else r.get("frequency_label")
+            cands = [c for c in str(of("candidates")).split(", ") if c]
+            if today in gone or any(a in cands for a in gone):
                 rows.append({"sample": r["sample"], "sample_name": r["sample_name"], "component": r["component"],
-                             "today_label": today, "today_label_absent": today in absent, "label": r["label"],
-                             "label_absent": r["status"] == "labeled" and r["label"] in absent,
-                             "candidates": r["candidates"]})
+                             "today_label": today, "today_label_absent": today in gone, "label": of("label"),
+                             "label_absent": of("status") == "labeled" and of("label") in gone,
+                             "candidates": of("candidates"), "label_now": r["label"]})
         table = pd.DataFrame(rows, columns=["sample", "sample_name", "component", "today_label", "today_label_absent",
-                                            "label", "label_absent", "candidates"])
+                                            "label", "label_absent", "candidates", "label_now"])
+        shown = {n for g in declared.values() for n in g} if given is None else given
+        absent = [n for n in self.target_structures if n in shown] or list(shown)
+        names = dict(zip(t["sample"], t["sample_name"]))
+        control = [names.get(c, c) for c in control]
         self.control_table = table
-        self.control_settings = {"control": control, "absent": absent, "label_rule": label_rule}
+        self.control_settings = {"control": control, "absent": absent, "label_rule": label_rule,
+                                 "components": len(mine), "declared": bool(set(mine["sample"]) & set(declared))}
         if save and getattr(self, "run_dir", None):
             table.to_csv(self.run_path("control_report.csv"), index=False)
             if getattr(self, "_record_depth", 1) <= 1:
@@ -1003,6 +1124,9 @@ class phase_analysis:
         component's ranked structures. One set is chosen for the whole comparison, from the
         gaps of every sample and component together, and applied to every sample."""
 
+        # The set is chosen from the gaps of all candidates, declared absent or not: a declaration in one sample must not
+        # change the set, and with it the labels, of the others.
+        with_all = getattr(self, "match_results_if_allowed", {})
         self.diffs = []
         self.params = []
         self.matchings = []
@@ -1016,7 +1140,7 @@ class phase_analysis:
             for r, result in enumerate(self.match_results[i]):
                 # result = [parameters, good_match, df_summary]; good_match holds the
                 # num_good_match best structures of every component, in rank order
-                good_match = result[1]
+                good_match = with_all["SI%d" % (i + 1)][r][1] if "SI%d" % (i + 1) in with_all else result[1]
                 diff = []
                 for j in range(1, len(good_match)):
                     if good_match[j][1] == good_match[j-1][1]:
@@ -1075,7 +1199,7 @@ class phase_analysis:
             print(best_match_result)
             print("\n")
             print("Best Match")
-            for k in range(0, len(best_match_result), len(self.target_structures)):
+            for k in range(0, len(best_match_result), len(self._allowed(i))):
                 print(best_match_result[k])
 
             print("*"*50)
@@ -1186,6 +1310,36 @@ class phase_analysis:
                 print("*"*50)
 
 
+    def _absent_lines(self):
+        """Per sample with a declared-absent structure: how many components each of the three rules would have given it."""
+        lines, undeclared = [], self.winners_if_allowed()
+        for sample, gone in getattr(self, "absent", {}).items():
+            line = "%s: declared absent %s" % (self.sample_names[int(sample[2:]) - 1], ", ".join(gone))
+            lvs = undeclared.get(sample, {})
+            if lvs:
+                line += ". Without the declaration it would be the label of " + ", ".join(
+                    "%d (%s)" % (sum(w[rule] in gone for w in lvs.values()), rule.capitalize())
+                    for rule in ("diff", "frequency", "median") if any(w[rule] is not None for w in lvs.values())
+                ) + " of %d components" % len(lvs)
+            lines.append(line)
+        if 0 < len(lines) < self.num_sub:
+            others = [n for i, n in enumerate(self.sample_names) if "SI%d" % (i + 1) not in self.absent]
+            line = ("%s may still get these labels, so a different label there can come from the declaration alone: compare "
+                    "them by the label without it" % ", ".join(others))
+            same, total = 0, 0
+            for sample, lvs in undeclared.items():       # labels that part only because of the declaration
+                for lv, w in lvs.items():
+                    named = self.frequency_winners.get(sample, {}).get(lv) if hasattr(self, "frequency_winners") else None
+                    if w["frequency"] in self.absent[sample] and named is not None:
+                        total += 1
+                        same += any(self.frequency_winners.get("SI%d" % (i + 1), {}).get(lv) == w["frequency"]
+                                    for i, n in enumerate(self.sample_names) if n in others)
+            if total:
+                line += (". For the Frequency rule that is the case for %d of the %d labels the declaration changed: another sample "
+                         "keeps the declared-absent label for the same component" % (same, total))
+            lines.append(line)
+        return lines
+
     def compare_all_methods(self):
         print("\n" + "*"*70)
         print("Comprehensive Match Summary (Diff vs. Frequency vs. Median)")
@@ -1239,6 +1393,8 @@ class phase_analysis:
             summary_df.set_index(['Sub Index', 'LV'], inplace=True)
             print("\n")
             print(summary_df.to_string())
+            for line in self._absent_lines():
+                print(line)
             print("\n" + "*"*70)
         else:
             print("No valid data found to summarize.")
@@ -1563,6 +1719,8 @@ class phase_analysis:
             report.append(f"- **Run Folder** (outputs and run_record.json): `{self.run_dir}`")
         report.append(f"- **Target Structures (CIF Library)**: {self.target_structures}"
                       + (f" (library `{self.cif_library_id}`)" if getattr(self, "cif_library_id", None) else ""))
+        for line in self._absent_lines():
+            report.append(f"- **Declared Absences**: {line}")
         if getattr(self, "fit_id", None):
             report.append(f"- **Profiles from Fit**: `{self.fit_id}`")
         report.append(f"- **Profile Shape**: {self.profile.shape}")
@@ -1821,6 +1979,8 @@ class phase_analysis:
                               "is not among the candidates.")
             headers = ["Sample", "Component", "Label", "Leading Phase", "Frequency Label (Today)", "q Factor", "Own Peaks on Rings",
                        "Sample Rings Explained", "Chance", "Why"]
+            declared = "label_if_allowed" in t.columns
+            headers += ["Label Without the Declaration"] if declared else []
             lines_ = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
             for _, r in t.iterrows():
                 fitted = np.isfinite(r["q_factor"]) if isinstance(r["q_factor"], (int, float)) else False
@@ -1830,7 +1990,8 @@ class phase_analysis:
                     cell(r["frequency_label"]), "%.3f" % r["q_factor"] if fitted else "-",
                     "%d of %d" % (r["peaks_on_rings"], r["peaks"]) if fitted else "-",
                     "%d of %d" % (r["rings_explained"], r["sample_rings"]) if fitted else "-",
-                    "%.1f%%" % (100 * r["chance"]) if fitted else "-", cell(r["reason"])]) + " |")
+                    "%.1f%%" % (100 * r["chance"]) if fitted else "-", cell(r["reason"])]
+                    + ([cell(r["label_if_allowed"])] if declared else [])) + " |")
             report.append("\n".join(lines_))
             report.append("")
 
@@ -1871,6 +2032,8 @@ class phase_analysis:
             report.append("- " + "; ".join("%s: %d" % (k, v) for k, v in counts.items()))
             headers = ["Sample", "Component", "Label", "Frequency Label (Today)", "Margin (1/Å)", "Broadening (1/Å)",
                        "q Factor", "Reflection Family", "Why"]
+            declared = "label_if_allowed" in t.columns
+            headers += ["Label Without the Declaration"] if declared else []
             lines_ = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
 
             for _, r in t.iterrows():
@@ -1878,17 +2041,22 @@ class phase_analysis:
                 margin = "-" if m is None or not np.isfinite(m) else "%.4f" % m
                 lines_.append(f"| {r['sample_name']} | {r['component']} | {r['label']} | {r.get('frequency_label') or '-'} | "
                               f"{margin} | {cell(r.get('broadening'))} | {cell(r.get('q_factor'))} | "
-                              f"{cell(r.get('reflection_family'))} | {cell(r.get('reason'))} |")
+                              f"{cell(r.get('reflection_family'))} | {cell(r.get('reason'))} |"
+                              + (f" {cell(r['label_if_allowed'])} |" if declared else ""))
             report.append("\n".join(lines_))
             report.append("")
-            if getattr(self, "control_table", None) is not None:
-                c, cs = self.control_table, self.control_settings
-                report.append(f"### Control: {', '.join(cs['control'])} (declared absent: {', '.join(cs['absent'])})")
-                report.append(f"Today's Frequency rule labels {int(c['today_label_absent'].sum()) if len(c) else 0} control "
-                              f"component(s) as a declared-absent structure; the new rule labels "
-                              f"{int(c['label_absent'].sum()) if len(c) else 0}. Every component where an absent structure "
-                              "is the label today or can come first: control_report.csv.")
-                report.append("")
+
+        if getattr(self, "control_table", None) is not None:
+            c, cs = self.control_table, self.control_settings
+            verb = "would label" if cs.get("declared") else "labels"
+            report.append(f"### Control: {', '.join(cs['control'])} (declared absent: {', '.join(cs['absent'])})")
+            report.append(("Without the declaration, today's" if cs.get("declared") else "Today's")
+                          + f" Frequency rule {verb} {int(c['today_label_absent'].sum()) if len(c) else 0} control "
+                          f"component(s) as a declared-absent structure; the new rule {verb} "
+                          f"{int(c['label_absent'].sum()) if len(c) else 0}. Every component where an absent structure "
+                          + ("would be the label or could come first" if cs.get("declared") else "is the label today or can come first")
+                          + ": control_report.csv." + (" With the declaration it is no label there." if cs.get("declared") else ""))
+            report.append("")
 
         if hasattr(self, 'mean_areas') and self.mean_areas is not None:
             report.append("## 4. Cluster Size and Area Analysis")
