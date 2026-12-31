@@ -15,8 +15,8 @@ from .utils import (
 from .runrecord import new_run_dir, RunRecord, recorded
 from .labels import (fit_peaks, first_place, own_reflections, is_lookalike, seen, label_text, cif_library_id,
                      significant_peaks, measured_broadening, fit_q_factor, family_text, scaled_pair, scale_to_peaks,
-                     component_peaks, read_together, on_rings, leading_phase, lead_text, LEAD_GUIDE, NO_PHASE, NO_PEAK,
-                     NOT_EXPLAINED, SIGNIFICANT, RANDOM_DRAWS)
+                     component_peaks, read_together, on_rings, leading_phase, lead_text, no_structure_text, LEAD_GUIDE,
+                     NO_PHASE, NO_PEAK, NOT_EXPLAINED, SIGNIFICANT, RANDOM_DRAWS)
 from .reference import read_au_references, match_reference, au_ring_width
 
 
@@ -1011,7 +1011,7 @@ class phase_analysis:
                             name, "" if len(off) == 1 else "s", ", ".join("%.4f" % v for v in off)))
                     last = next((x["reason"] for x in reversed(rounds) if x["reason"]), "")
                     status = NOT_EXPLAINED if accepted else "undecided"
-                    row.update(status=status, label=status if accepted else "undecided: no structure beats chance",
+                    row.update(status=status, label=status if accepted else no_structure_text(rounds),
                                candidates="", reason="; ".join(closest + ([last] if last else [])))
                     continue
                 info = rounds[r["round"] - 1]
@@ -1972,7 +1972,7 @@ class phase_analysis:
             if "leading_phase" in t.columns:
                 report.append("Leading phase: for every component the rule reads, the phase that leads, whatever its label. Among "
                               "candidates, the leader has the most ring evidence, and its lead is that evidence over the "
-                              "runner-up's (a label needs %g×). Where no structure beats chance, the leader is the structure "
+                              "runner-up's (a label needs %g×). Where no structure is accepted, the leader is the structure "
                               "random rings match least often among those that hold the component's peaks. The label is not "
                               "changed. A lead is a hint, not a label" % (1 / st["chance_limit"])
                               + (": " + LEAD_GUIDE if LEAD_GUIDE else ".") + " No leader can be right when the right CIF "
