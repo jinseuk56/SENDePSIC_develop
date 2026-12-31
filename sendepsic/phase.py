@@ -30,12 +30,14 @@ def read_profile_counts(signal):
 
 def read_profile_info(signal):
     """What a saved profile file says about itself: num_sub, num_comp, sample_names (the radial run's
-    subfolders, or None) and fit_id (the NMF fit that made the profiles, or None for older files)."""
+    subfolders, or None), fit_id (the NMF fit that made the profiles, or None for older files) and averaged_over
+    (the pixels averaged: "mask" or "areas", see single_phase_investigation; None for older files, which used areas)."""
     num_sub, num_comp = read_profile_counts(signal)
     md = signal.metadata
     names = str(md.Signal.subfolders).split(",") if md.has_item("Signal.subfolders") else None
     fit_id = str(md.Signal.fit_id) if md.has_item("Signal.fit_id") else None
-    return {"num_sub": num_sub, "num_comp": num_comp, "sample_names": names, "fit_id": fit_id}
+    over = str(md.Signal.averaged_over) if md.has_item("Signal.averaged_over") else None
+    return {"num_sub": num_sub, "num_comp": num_comp, "sample_names": names, "fit_id": fit_id, "averaged_over": over}
 
 
 def _best_param_index(diffs_sub):
@@ -98,13 +100,15 @@ class phase_analysis:
         else:
             print("Default figure save path cleared. Figures will display in notebook.")
     def phase_matching_initialization(self, str_path, target_structures, profile, num_comp, num_sub=1, crop=None, color_rep=None,
-                                      crop_q=None, profile_step=None, sample_names=None, fit_id=None, absent=None):
+                                      crop_q=None, profile_step=None, sample_names=None, fit_id=None, absent=None,
+                                      averaged_over=None):
         """crop: [start, end] in profile indices. crop_q: [start, end] in 1/Å instead, turned into
         indices with profile_step, the step stored in the profile file (1/Å per index).
         The candidate CIFs (those of target_structures) are one library: its ID, from the files' names and
         contents, goes in the run record and in every label table. sample_names (one per sample, e.g. the
         radial run's subfolders) and fit_id (the NMF fit that made the profiles) are carried into the label
-        tables; read_profile_info(signal) gives both from a profile file that recorded them.
+        tables; read_profile_info(signal) gives both from a profile file that recorded them, and averaged_over (the
+        pixels the profiles are averaged over, "mask" or "areas"), which goes into the run record and the report.
         absent: what a sample cannot hold, from how it was made: {sample name or "SI#": structure or list of them}, e.g.
         {"ctrl-20": "BA_n=2"}. The structure stays in the library and is scored like the others, but it cannot be that
         sample's label in any rule. Every label table says what the label would be without the declaration
@@ -143,12 +147,13 @@ class phase_analysis:
             raise ValueError("sample_names has %d names for %d samples" % (len(sample_names), num_sub))
         self.sample_names = list(sample_names) if sample_names is not None else ["SI%d" % (i + 1) for i in range(num_sub)]
         self.fit_id = fit_id
+        self.averaged_over = averaged_over
         self.absent = self._read_absent(absent)
         self.match_results_if_allowed = {}
         self._simulated = {}
         if getattr(self, "run_record", None) is not None and getattr(self, "_record_depth", 1) <= 1:
             self.run_record.resolve(cif_library=self.cif_library_id, cif_files=[os.path.basename(a) for a in self.cif_files],
-                                    sample_names=self.sample_names, fit_id=fit_id, declared_absent=self.absent)
+                                    sample_names=self.sample_names, fit_id=fit_id, declared_absent=self.absent, averaged_over=averaged_over)
 
         if color_rep != None:
             self.color_rep = color_rep
@@ -1723,6 +1728,9 @@ class phase_analysis:
             report.append(f"- **Declared Absences**: {line}")
         if getattr(self, "fit_id", None):
             report.append(f"- **Profiles from Fit**: `{self.fit_id}`")
+        if getattr(self, "averaged_over", None):
+            report.append("- **Profiles Averaged over**: " + {"mask": "every pixel of each component's mask",
+                          "areas": "the pixels inside the areas' outlines (DBSCAN)"}.get(self.averaged_over, str(self.averaged_over)))
         report.append(f"- **Profile Shape**: {self.profile.shape}")
         report.append(f"- **Crop Window**: `{self.crop}` (indices: `{self.crop[0]}~{self.crop[1]}`)")
         if getattr(self, 'crop_q', None) is not None:

@@ -2256,16 +2256,38 @@ class radial_profile_analysis():
             return
 
 
+    def _add_to_means(self, i, j, lv, points):
+        """Adds the profiles (and EDX spectra and moments) of these pixels of scan j of sample i to a component's sums."""
+        key, at = 'sub_index_%d_LV%d'%(i+1, lv+1), (points[:, 0], points[:, 1])
+        if self.simult_edx and self.edx_range_flag:
+            self.mean_edx[key] += np.sum(self.edx_split[i][j].data[at], axis=0)
+        if self.zernike:
+            self.mean_zernike[key] += np.sum(self.zernike_split[i][j].data[at], axis=0)
+        self.mean_rvp[key] += np.sum(self.radial_var_split[i][j].data[at], axis=0)
+        self.mean_rmp[key] += np.sum(self.radial_avg_split[i][j].data[at], axis=0)
+        self.num_pixel[key] += len(points)
+        self.data_num_pixel[key] += len(points)
+
     def single_phase_investigation(self, visual=True, fig_save=False, dp_shape=[515, 515], crop_ind=[0, 515, 0, 515],
                                    eps=4.5, min_sample=30, virtual_4D=True, diff_size=False, size_list=None, cut_too_large=2/3,
-                                   boundary_method=None, fill_method=None, concave_ratio=None, save_figure=False):
-        """Groups each component's mask pixels of every scan into areas (DBSCAN: eps in pixels, min_sample),
-        fills each area's outline, and averages the profiles, spectra and patterns of the filled areas.
+                                   boundary_method=None, fill_method=None, concave_ratio=None, save_figure=False,
+                                   average_over="mask", areas=None):
+        """Averages the profiles (and EDX spectra and moments) of every component in every sample, and groups the mask
+        pixels into areas where one pattern per grain is needed.
 
-        cut_too_large: an area whose filled outline covers more than this share of its scan is left out of every
-        average, and listed (printed, in too_large_areas and in the run record). Default 2/3 (owner, 20 Dec 2026):
-        DBSCAN joins a dense mask into one area over nearly the whole scan, which is not one crystal. None keeps
-        every area. The per-scan table's fractions come from the masks and are not changed.
+        average_over: the pixels averaged.
+            "mask" (default): every pixel of the component's high-coefficient mask, once. No clustering, no outline.
+            "areas": the pixels inside the outlines of the areas (the rule before January 2027). The clustering drops
+            pixels that are isolated or in small grains, more of them where a component is rare, and the outlines add
+            pixels that are not in the mask, so the average depends on the sample's grain sizes.
+        areas: True makes the areas (DBSCAN: eps in pixels, min_sample; each area's outline is filled), False does not,
+        None makes them only when they are needed: for virtual_4D (one summed pattern per area, for orientation mapping)
+        or for average_over="areas". Without areas, eps to fill_method have no effect and the area lists stay empty.
+
+        cut_too_large: an area whose filled outline covers more than this share of its scan is left out (of the patterns
+        and of average_over="areas"), and listed (printed, in too_large_areas and in the run record). Default 2/3 (owner,
+        20 Dec 2026): DBSCAN joins a dense mask into one area over nearly the whole scan, which is not one crystal. None
+        keeps every area. The masks, the per-scan table's fractions and average_over="mask" are not changed by it.
 
         The areas' patterns (virtual_4D) go to area_patterns.h5 in the run folder after every scan, so memory does not
         grow with the number of scans; dp_storage[key] still reads like the list it was (see sendepsic.patterns)."""
@@ -2281,6 +2303,17 @@ class radial_profile_analysis():
         fill_method_val = fill_method if fill_method is not None else self.fill_method
         concave_ratio_val = concave_ratio if concave_ratio is not None else self.concave_ratio
 
+        if average_over not in ("mask", "areas"):
+            raise ValueError('average_over: "mask" (every pixel of the component\'s mask) or "areas" (the pixels inside the areas\' outlines)')
+        if areas is None:
+            areas = bool(virtual_4D) or average_over == "areas"
+        elif not areas and (virtual_4D or average_over == "areas"):
+            raise ValueError("areas=False: %s needs the areas" % ('average_over="areas"' if average_over == "areas" else
+                             "virtual_4D=True (one pattern per area)"))
+        self.average_over, self.areas_made = average_over, bool(areas)
+        print("profiles and spectra: averaged over " + ("every pixel of each component's mask" if average_over == "mask" else
+              "the pixels inside the areas' outlines") + ("" if areas else "; no areas are made (areas=True makes them)"))
+
         self.mean_edx = {}
         self.mean_zernike = {}
         self.mean_rvp = {}
@@ -2288,12 +2321,16 @@ class radial_profile_analysis():
         self.num_pixel = {}
         self.dp_storage = {}
         pattern_file = self.run_path("area_patterns.h5")
-        if os.path.exists(pattern_file):       # the patterns of an earlier call of this step
-            os.remove(pattern_file)
+        if virtual_4D and os.path.exists(pattern_file):       # replaced by the patterns of this call; without new patterns
+            os.remove(pattern_file)                           # it stays, as it may belong to a finished run that was loaded
         self.dp_num_pixel = {}
         self.dp_mask_pixel = {}
         self.dp_source = {}
-        self.mask_num_pixel = {}
+        self.mask_num_pixel = {}       # mask pixels inside the areas
+        self.area_num_pixel = {}       # pixels inside the areas' outlines
+        self.area_in_mask = {}         # mask pixels inside at least one outline, each counted once
+        self.area_not_in_mask = {}     # other pixels inside at least one outline, each counted once
+        self.component_num_pixel = {}  # every pixel of the component's mask
         self.num_areas = {}
         self.failed_outlines = []
         self.too_large_areas = []      # (scan, component, area number, pixels, share of the scan)
@@ -2326,6 +2363,10 @@ class radial_profile_analysis():
                 # area's position in that file's area list (pos_lv_pixel_split), to map results back
                 self.dp_source['sub_index_%d_LV%d'%(s+1, i+1)] = []
                 self.mask_num_pixel['sub_index_%d_LV%d'%(s+1, i+1)] = 0
+                self.area_num_pixel['sub_index_%d_LV%d'%(s+1, i+1)] = 0
+                self.area_in_mask['sub_index_%d_LV%d'%(s+1, i+1)] = 0
+                self.area_not_in_mask['sub_index_%d_LV%d'%(s+1, i+1)] = 0
+                self.component_num_pixel['sub_index_%d_LV%d'%(s+1, i+1)] = 0
                 self.num_areas['sub_index_%d_LV%d'%(s+1, i+1)] = 0
 
 
@@ -2360,15 +2401,21 @@ class radial_profile_analysis():
                     min_sample_used = int(min_sample*size/min_size)
                 else:
                     min_sample_used = min_sample
-                self.effective_small_area(data_key=data_key, threshold_map="NMF", eps=eps, min_sample=min_sample_used, visual_result=False)
-                self.cluster_settings_per_scan.append({"file": os.path.basename(adr), "eps": eps, "min_sample": min_sample_used,
-                                                       "scan_step": _format_scan_step(self.scan_step_split[i][j])})
-                    
-                # the per-area patterns are summed below over each area's outline pixels, the same
-                # pixels as its profile and EDX, so the 4D data is loaded here rather than there
-                self.small_area_investigation(visual_cluster=False, visual_dp=False, save=False, also_tiff=False, virtual_4D=False,
-                                              boundary_method=boundary_method_val, concave_ratio=concave_ratio_val)
-                
+                if areas:
+                    self.effective_small_area(data_key=data_key, threshold_map="NMF", eps=eps, min_sample=min_sample_used, visual_result=False)
+                    self.cluster_settings_per_scan.append({"file": os.path.basename(adr), "eps": eps, "min_sample": min_sample_used,
+                                                           "scan_step": _format_scan_step(self.scan_step_split[i][j])})
+
+                    # the per-area patterns are summed below over each area's outline pixels, so the 4D data is
+                    # loaded here rather than there
+                    self.small_area_investigation(visual_cluster=False, visual_dp=False, save=False, also_tiff=False, virtual_4D=False,
+                                                  boundary_method=boundary_method_val, concave_ratio=concave_ratio_val)
+                else:
+                    self._select_data_by_key(data_key)
+                    self.clustered_lv = [np.zeros(np.shape(self.thresh_coeff_split[lv][i][j])) for lv in range(self.num_comp)]
+                    self.centroid_lv = [[] for _ in range(self.num_comp)]
+                    self.boundary_lv = [[] for _ in range(self.num_comp)]
+
                 self.sub_clustered_lv.append(self.clustered_lv)
                 self.sub_centroid_lv.append(self.centroid_lv)
                 self.sub_boundary_lv.append(self.boundary_lv)
@@ -2383,6 +2430,14 @@ class radial_profile_analysis():
                 ax.imshow(np.sum(self.radial_avg_split[self.sub_ind][self.img_ind].data, axis=2), cmap="gray")
                 failed_outlines = []
                 for lv in range(self.num_comp):
+                    mask = np.asarray(self.thresh_coeff_split[lv][i][j]) > 0
+                    mask_points = np.argwhere(mask)
+                    covered = np.zeros(mask.shape, dtype=bool)      # pixels inside at least one of the component's outlines
+                    self.component_num_pixel['sub_index_%d_LV%d'%(i+1, lv+1)] += len(mask_points)
+                    if average_over == "mask" and len(mask_points):
+                        self._add_to_means(i, j, lv, mask_points)
+                        if not areas:
+                            ax.scatter(mask_points[:, 1], mask_points[:, 0], s=0.5, color=self.color_rep[lv+1], alpha=0.5)
                     label_cluster = self.clustered_lv[lv]
                     label_list = np.unique(label_cluster).astype(int)
                     for l in range(0, len(label_list)-1, 1):
@@ -2407,9 +2462,9 @@ class radial_profile_analysis():
                                 grid_pts = np.stack((grid_y.ravel(), grid_x.ravel()), axis=1).astype(np.float32)
                                 del grid_y, grid_x  # free immediately; grid_pts holds the data
                                 path = mpath.Path(hull.astype(np.float32))
-                                mask = path.contains_points(grid_pts, radius=-1e-9)
-                                inside_points = grid_pts[mask].astype(int)
-                                del grid_pts, mask  # free large intermediates before vstack
+                                inside = path.contains_points(grid_pts, radius=-1e-9)
+                                inside_points = grid_pts[inside].astype(int)
+                                del grid_pts, inside  # free large intermediates before vstack
                                 
                                 inside_points = np.vstack((inside_points, hull))
                                 inside_points = np.unique(inside_points, axis=0).astype(int)
@@ -2420,8 +2475,8 @@ class radial_profile_analysis():
                                 grid_y, grid_x = np.mgrid[int(x_min):int(x_max), int(y_min):int(y_max)]
                                 grid_pts = np.stack((grid_y.ravel(), grid_x.ravel()), axis=1)
                                 pts_geom = shapely.points(grid_pts)
-                                mask = shapely.contains(polygon, pts_geom)
-                                inside_points = grid_pts[mask]
+                                inside = shapely.contains(polygon, pts_geom)
+                                inside_points = grid_pts[inside]
                                 
                                 inside_points = np.vstack((inside_points, hull))
                                 inside_points = np.unique(inside_points, axis=0).astype(int)
@@ -2440,16 +2495,10 @@ class radial_profile_analysis():
                         else:                           
                             ax.scatter(inside_points[:, 1], inside_points[:, 0], s=0.5, color=self.color_rep[lv+1], alpha=0.5)
                             
-                            if self.simult_edx and self.edx_range_flag: 
-                                self.mean_edx['sub_index_%d_LV%d'%(i+1, lv+1)] += np.sum(self.edx_split[self.sub_ind][self.img_ind].data[inside_points[:, 0], inside_points[:, 1]], axis=0)
-                                
-                            if self.zernike:
-                                self.mean_zernike['sub_index_%d_LV%d'%(i+1, lv+1)] += np.sum(self.zernike_split[self.sub_ind][self.img_ind].data[inside_points[:, 0], inside_points[:, 1]], axis=0)
-                                
-                            self.num_pixel['sub_index_%d_LV%d'%(i+1, lv+1)] += len(inside_points)
-                            self.mean_rvp['sub_index_%d_LV%d'%(i+1, lv+1)] += np.sum(self.radial_var_split[self.sub_ind][self.img_ind].data[inside_points[:, 0], inside_points[:, 1]], axis=0)
-                            self.mean_rmp['sub_index_%d_LV%d'%(i+1, lv+1)] += np.sum(self.radial_avg_split[self.sub_ind][self.img_ind].data[inside_points[:, 0], inside_points[:, 1]], axis=0)
-                            self.data_num_pixel['sub_index_%d_LV%d'%(i+1, lv+1)] += len(inside_points)
+                            if average_over == "areas":
+                                self._add_to_means(i, j, lv, inside_points)
+                            self.area_num_pixel['sub_index_%d_LV%d'%(i+1, lv+1)] += len(inside_points)
+                            covered[inside_points[:, 0], inside_points[:, 1]] = True
                             n_mask = int(np.sum(label_cluster == area_label))
                             self.mask_num_pixel['sub_index_%d_LV%d'%(i+1, lv+1)] += n_mask
                             self.num_areas['sub_index_%d_LV%d'%(i+1, lv+1)] += 1
@@ -2468,6 +2517,8 @@ class radial_profile_analysis():
                             # Store as numpy array (not .tolist()) to avoid ~5x Python object overhead
                             self.data_pos_pixel['sub_index_%d_LV%d'%(i+1, lv+1)].append(inside_points)
                             del inside_points  # free immediately; stored reference above keeps it alive
+                    self.area_in_mask['sub_index_%d_LV%d'%(i+1, lv+1)] += int(np.sum(covered & mask))
+                    self.area_not_in_mask['sub_index_%d_LV%d'%(i+1, lv+1)] += int(np.sum(covered & ~mask))
 
                 if failed_outlines:
                     print("%s: %d area outlines could not be filled, so those areas use their mask pixels only "
@@ -2507,7 +2558,9 @@ class radial_profile_analysis():
             self.boundary_lv_split.append(self.sub_boundary_lv)
 
         if getattr(self, "run_record", None) is not None:
-            self.run_record.resolve(cluster_settings_per_scan=self.cluster_settings_per_scan,
+            self.run_record.resolve(average_over=average_over, areas_made=self.areas_made, pixels_averaged=dict(self.num_pixel),
+                                    mask_pixels=dict(self.component_num_pixel), mask_pixels_in_areas=dict(self.area_in_mask),
+                                    cluster_settings_per_scan=self.cluster_settings_per_scan,
                                     failed_outlines=self.failed_outlines,
                                     cut_too_large=cut_too_large, too_large_areas=self.too_large_areas,
                                     areas_per_component={k: v for k, v in self.num_areas.items()},
@@ -4322,7 +4375,7 @@ class radial_profile_analysis():
                 report.append("\n".join(table_lines))
                 report.append("")
 
-        if hasattr(self, 'clustering_params') and self.clustering_params:
+        if getattr(self, 'clustering_params', None) and getattr(self, 'areas_made', True):
             report.append("## 6. Spatial Clustering of Grain Areas")
             report.append(f"- **Algorithm**: `{self.clustering_params.get('algorithm')}`")
             report.append(f"- **Parameters**: `eps={self.clustering_params.get('eps')}`, `min_sample={self.clustering_params.get('min_sample')}`")
@@ -4406,15 +4459,27 @@ class radial_profile_analysis():
             report.append("")
 
         if getattr(self, 'mask_num_pixel', None):
-            report.append("## 7. Single-Phase Areas")
-            report.append("Profiles, EDX and the saved per-area patterns all use each area's outline pixels (every pixel inside its outer boundary). The mask pixels are the area's own above-threshold pixels.")
-            headers = ["Subfolder", "LV", "Areas", "Outline Pixels", "Mask Pixels"]
-            rows = []
+            over_mask, made = getattr(self, "average_over", "areas") == "mask", getattr(self, "areas_made", True)
+            in_mask = getattr(self, "component_num_pixel", None) or {}
+            in_areas = getattr(self, "area_num_pixel", None) or self.num_pixel      # states saved before January 2027
+            in_both = getattr(self, "area_in_mask", None) or self.mask_num_pixel
+            added = getattr(self, "area_not_in_mask", None) or {k: in_areas[k] - in_both[k] for k in in_areas}
+            report.append("## 7. Averaged Pixels and Areas")
+            report.append("Profiles and EDX are averaged over " + ("every pixel of each component's mask, once; no clustering and no "
+                          "outline." if over_mask else "the pixels inside the areas' outlines, so they depend on what the clustering keeps."))
+            if made:
+                report.append("The areas group mask pixels that lie close together (DBSCAN) and fill each group's outline. " + (
+                              "They are used only for the patterns saved per area. " if over_mask else "")
+                              + "\"Left Out\" is the share of the mask pixels in no area (isolated, in a small grain, or in an area "
+                              "that is too large); \"Not in Mask\" the share of the area pixels that the outlines added.")
+            headers = ["Subfolder", "LV", "Mask Pixels"] + (["Areas", "Area Pixels", "Left Out", "Not in Mask"] if made else [])
+            rows, share = [], lambda part, whole: "%.0f%%" % (100 * part / whole) if whole else "-"
             for i, sub in enumerate(self.subfolders):
                 for lv in range(self.num_comp):
                     key = 'sub_index_%d_LV%d'%(i+1, lv+1)
-                    rows.append([sub, f"LV{lv+1}", str(self.num_areas.get(key, 0)),
-                                 str(int(self.num_pixel.get(key, 0))), str(int(self.mask_num_pixel.get(key, 0)))])
+                    whole, kept, area, extra = (int(d.get(key, 0)) for d in (in_mask, in_both, in_areas, added))
+                    rows.append([sub, f"LV{lv+1}", str(whole) if in_mask else "-"] + (
+                        [str(self.num_areas.get(key, 0)), str(area), share(whole - kept, whole), share(extra, kept + extra)] if made else []))
             table_lines = []
             table_lines.append("| " + " | ".join(headers) + " |")
             table_lines.append("| " + " | ".join(["---"] * len(headers)) + " |")

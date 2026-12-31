@@ -135,7 +135,7 @@ def check_outline_patterns(tmp):
     run.NMF_decompose(2, verbose=False)
     run.NMF_comparison(percentile_threshold=50, visual_individual=False)
     plt.close("all")
-    run.single_phase_investigation(visual=False, eps=1.5, min_sample=4, virtual_4D=True,
+    run.single_phase_investigation(visual=False, eps=1.5, min_sample=4, virtual_4D=True, average_over="areas",
                                    dp_shape=[6, 6], crop_ind=[0, 6, 0, 6],
                                    boundary_method="custom", fill_method="path")
     plt.close("all")
@@ -155,7 +155,7 @@ def check_outline_patterns(tmp):
             larger += n_pix > n_mask
         assert sum(run.dp_num_pixel[key]) == run.num_pixel[key]
     assert larger > 0, "no area had holes in the test setup"
-    assert "Outline Pixels" in run.summary_report()
+    assert "Not in Mask" in run.summary_report()
 
 
 def match_rows(sub, scores):

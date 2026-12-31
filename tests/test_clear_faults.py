@@ -219,7 +219,7 @@ def check_failed_outlines(tmp):
     original = rp_module.ConcaveHull
     rp_module.ConcaveHull = BrokenHull
     try:
-        run.single_phase_investigation(visual=False, eps=1.5, min_sample=4, virtual_4D=False,
+        run.single_phase_investigation(visual=False, eps=1.5, min_sample=4, virtual_4D=False, average_over="areas",
                                        boundary_method="custom", fill_method="shapely")
     finally:
         rp_module.ConcaveHull = original

@@ -53,7 +53,7 @@ def check_record_contents(tmp):
     run.basic_setup([], 0.0, base.PROFILE_LENGTH * base.STEP, visual=False)
     run.NMF_decompose(2, verbose=False, seed=7)
     run.NMF_comparison(percentile_threshold=50, visual_individual=False)
-    run.single_phase_investigation(visual=False, eps=1.5, min_sample=4, virtual_4D=False,
+    run.single_phase_investigation(visual=False, eps=1.5, min_sample=4, virtual_4D=False, average_over="areas",
                                    boundary_method="custom", fill_method="path")
     plt.close("all")
     rec = load_record(run)

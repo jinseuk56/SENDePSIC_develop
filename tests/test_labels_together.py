@@ -310,7 +310,7 @@ def check_too_large_areas(tmp):
                                   guarantees.PHASES, q, seed=1)
     run = guarantees._analyse(root, ["x"], os.path.join(tmp, "large_runs"), seed=7, num_comp=2, percentile=35)
     quiet(run.effective_small_area, data_key="20260101_000001", threshold_map="NMF", eps=2.0, min_sample=5)
-    kw = dict(visual=False, virtual_4D=False, eps=2.0, min_sample=5, boundary_method="custom", fill_method="path")
+    kw = dict(visual=False, virtual_4D=False, average_over="areas", eps=2.0, min_sample=5, boundary_method="custom", fill_method="path")
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         run.single_phase_investigation(**kw)
