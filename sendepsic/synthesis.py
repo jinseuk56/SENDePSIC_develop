@@ -339,7 +339,9 @@ def synthesis_table(rpa, pa, acom=None, cif_paths=None, min_correlation=0.0, lab
                 acom_settings.setdefault(k, set()).add(str(st[k]))
     info = {"fit": fit, "mask_rule": mask_rule_text(rpa), "label_rule": label_rule,
             "label_settings": getattr(pa, {"margins": "margin_settings", "together": "together_settings"}.get(label_rule, ""), None),
-            "cif_library": getattr(pa, "cif_library_id", None), "acom_datasets": len(areas),
+            "cif_library": getattr(pa, "cif_library_id", None),
+            "declared_absent": {pa.sample_names[int(k[2:]) - 1]: v for k, v in (getattr(pa, "absent", None) or {}).items()},
+            "acom_datasets": len(areas),
             "acom_settings": {k: sorted(v) for k, v in acom_settings.items()},
             "acom_crystals": sorted(infos), "min_correlation": min_correlation}
     return table, info
@@ -393,6 +395,9 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
         report.append(f"- **Labels**: label_rule \"{label_rule}\" (today's rules, without margins)")
     if info["cif_library"]:
         report.append(f"- **CIF library**: `{info['cif_library']}`")
+    if info["declared_absent"]:
+        report.append("- **Declared absent** (cannot be a label there): "
+                      + "; ".join("%s: %s" % (k, ", ".join(v)) for k, v in info["declared_absent"].items()))
     if acom_pkl_path is None:
         report.append("- **Orientations**: no ACOM result given")
     else:
