@@ -432,6 +432,9 @@ def acom_orientation_summary(pkl_path, crystal_system='cubic', num_clusters=3, t
         
     report = []
     report.append("# ACOM Dominant Orientation Summary Report\n")
+    report.append("*Pole names here come from clustering inverse-pole-figure colors, which mislabels poles "
+                  "(a sorted color triplet is not a direction). For orientation statistics use "
+                  "`texture.phase_texture` and `texture.texture_report`.*\n")
     report.append(f"- **Result File**: `{os.path.basename(pkl_path)}`")
     report.append(f"- **Crystal System**: `{crystal_system}`")
     report.append(f"- **Number of Clusters**: {num_clusters}")
