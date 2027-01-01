@@ -33,6 +33,7 @@ from .utils import (
 )
 from .feature_extract import feature_extract
 from .runrecord import new_run_dir, RunRecord, recorded
+from .masks import RULES as MASK_RULES, component_masks, describe_rule
 
 
 def _format_scan_step(step):
@@ -1039,8 +1040,45 @@ class radial_profile_analysis():
                     plt.show()            
 
 
+    def _scan_intensity_maps(self):
+        """Each loaded scan's intensity map: its mean profile summed over the analysis q-range, in the
+        data's own units (the quantity weak_floor is compared with)."""
+        lo, hi = self.range_ind[0], self.range_ind[1]
+        return [np.asarray(sig.data, dtype=float)[..., lo:hi].sum(axis=-1)
+                for sublist in self.radial_avg_split for sig in sublist]
+
+    def _split_by_scan(self, per_scan):
+        """A flat per-scan list (in loading order) as [subfolder][scan]."""
+        out, k = [], 0
+        for i in range(len(self.subfolders)):
+            n = len(self.radial_var_split[i])
+            out.append(list(per_scan[k:k + n]))
+            k += n
+        return out
+
+    def _component_masks(self, mask_rule="percentile", percentile_threshold=90, share_threshold=0.3, weak_floor=None):
+        """Masks of every component in every loaded scan from the current NMF fit, under one rule
+        (sendepsic.masks.component_masks). Returns (masks per scan, weak-signal maps per scan, settings)."""
+        if not hasattr(self, "run_SI") or getattr(self.run_SI, "coeffs_reshape", None) is None:
+            raise ValueError("No NMF fit yet: run NMF_decompose first.")
+        intensity = self._scan_intensity_maps() if weak_floor is not None else None
+        return component_masks(self.run_SI.coeffs_reshape, self.run_SI.DR_comp_vectors, rule=mask_rule,
+                               percentile_threshold=percentile_threshold, share_threshold=share_threshold,
+                               weak_floor=weak_floor, intensity_maps=intensity, pooled_coeffs=self.run_SI.DR_coeffs)
+
     def NMF_comparison(self, str_name=None, percentile_threshold=90, ref_variance=0.7, 
-                       visual_title=True, title_font_size=10, axis_off=True, visual_individual=True, save_figure=False):
+                       visual_title=True, title_font_size=10, axis_off=True, visual_individual=True, save_figure=False,
+                       mask_rule="percentile", share_threshold=0.3, weak_floor=None):
+        """Component masks and the mean profiles inside them.
+
+        mask_rule: which pixels count for a component (see sendepsic.masks):
+          "percentile" (default, today's rule): coefficient above percentile_threshold of that component's
+              coefficients pooled over every loaded file;
+          "share": the component's share of the pixel's signal is at least share_threshold (a pixel can
+              count for several components; the fraction is the area where the component is present);
+          "assign": each pixel to the component with the largest share (the area where it dominates).
+        weak_floor (share and assign only): pixels whose intensity (summed mean profile over the analysis
+          q-range) is below it are "weak signal" and count for no component; None: no weak-signal class."""
         if self.global_save:
             save_figure = True
 
@@ -1049,7 +1087,12 @@ class radial_profile_analysis():
         else:
             _eff_save = None
 
-        self.percentile_threshold = percentile_threshold
+        masks, weak, mask_info = self._component_masks(mask_rule, percentile_threshold, share_threshold, weak_floor)
+        self.mask_rule = mask_rule
+        self.mask_settings = mask_info
+        self.weak_split = self._split_by_scan(weak)
+        self.percentile_threshold = percentile_threshold if mask_rule == "percentile" else None
+        print("mask rule: " + mask_info["description"])
         # Show the pixels with high coefficients for each loading vector and the averaged profiles for the mask region
         coeff_split = []
         thresh_coeff_split = []
@@ -1085,8 +1128,8 @@ class radial_profile_analysis():
             # ax_lv[0].set_facecolor("lightgray")
             fig_lv.suptitle("Loading vector %d"%(lv+1))
         
-            thresh = np.percentile(self.run_SI.DR_coeffs[:, lv], percentile_threshold)
-            print("threshold coefficient value for loading vector %d = %f"%(lv+1, thresh))
+            if mask_rule == "percentile":
+                print("threshold coefficient value for loading vector %d = %f"%(lv+1, mask_info["thresholds"][lv]))
 
             k=0
             sub_lv_line = []
@@ -1111,9 +1154,7 @@ class radial_profile_analysis():
                     
                 for j in range(num_img):
                     coeff.append(self.run_SI.coeffs_reshape[k][:, :, lv])
-                    coeff_map = self.run_SI.coeffs_reshape[k][:, :, lv].copy()
-                    coeff_map[coeff_map<=thresh] = 0
-                    coeff_map[coeff_map>thresh] = 1
+                    coeff_map = masks[k][:, :, lv].astype(self.run_SI.coeffs_reshape[k].dtype)
                     thresh_coeff.append(coeff_map)
                     area = self.radial_var_split[i][j].axes_manager[0].scale**2 * np.sum(coeff_map)
                     high_coeff_area.append(area)
@@ -3788,42 +3829,83 @@ class radial_profile_analysis():
         return table
 
 
-    def per_scan_table(self, n_boot=2000, boot_seed=0, save=True):
-        """One row per scan and component from the current masks: mask pixels, scan pixels, fraction of the
-        scan, mean coefficient over the scan and inside the mask. Per sample (subfolder) and component: the
-        mean fraction over its scans, the scan-to-scan SD and a bootstrap 95% interval of the mean (scans
-        resampled with replacement, seed boot_seed). Saved as CSV in the run folder."""
-        if not hasattr(self, "thresh_coeff_split"):
-            raise ValueError("No masks yet: run NMF_comparison first.")
+    def _scan_rows(self, masks_by_lv, rule, weak_by_scan=None):
+        """Rows of the per-scan table for masks given as [component][subfolder][scan]."""
         rows = []
         for lv in range(self.num_comp):
+            k = 0
             for i, sub in enumerate(self.subfolders):
                 for j, path in enumerate(self.loaded_data_path[i]):
-                    mask = np.asarray(self.thresh_coeff_split[lv][i][j]) > 0
-                    coeff = np.asarray(self.coeff_split[lv][i][j], dtype=float)
+                    mask = np.asarray(masks_by_lv[lv][i][j]) > 0
+                    coeff = np.asarray(self.run_SI.coeffs_reshape[k][:, :, lv], dtype=float)
+                    weak = int(np.asarray(weak_by_scan[i][j]).sum()) if weak_by_scan is not None else 0
                     rows.append(dict(sample=sub, scan=os.path.basename(path)[:15], component="LV%d" % (lv + 1),
                                      mask_pixels=int(mask.sum()), scan_pixels=int(mask.size),
                                      fraction=float(mask.sum() / mask.size), mean_coefficient=float(coeff.mean()),
-                                     mean_coefficient_in_mask=float(coeff[mask].mean()) if mask.any() else np.nan))
-        table = pd.DataFrame(rows)
+                                     mean_coefficient_in_mask=float(coeff[mask].mean()) if mask.any() else np.nan,
+                                     mask_rule=rule, weak_pixels=weak))
+                    k += 1
+        return pd.DataFrame(rows)
+
+    @staticmethod
+    def _sample_summary(table, n_boot, boot_seed, keys=("sample", "component")):
+        """Per group: number of scans, mean fraction, scan-to-scan SD and a bootstrap 95% interval of the mean."""
         rng = np.random.default_rng(boot_seed)
         summary = []
-        for (sub, comp), g in table.groupby(["sample", "component"], sort=False):
+        for key, g in table.groupby(list(keys), sort=False):
             f = g["fraction"].to_numpy()
             boots = rng.choice(f, size=(n_boot, len(f)), replace=True).mean(axis=1)
-            summary.append(dict(sample=sub, component=comp, scans=len(f), mean_fraction=float(f.mean()),
-                                sd_between_scans=float(f.std(ddof=1)) if len(f) > 1 else np.nan,
-                                ci95_low=float(np.percentile(boots, 2.5)), ci95_high=float(np.percentile(boots, 97.5))))
-        summary = pd.DataFrame(summary)
+            row = dict(zip(keys, key if isinstance(key, tuple) else (key,)))
+            row.update(scans=len(f), mean_fraction=float(f.mean()),
+                       sd_between_scans=float(f.std(ddof=1)) if len(f) > 1 else np.nan,
+                       ci95_low=float(np.percentile(boots, 2.5)), ci95_high=float(np.percentile(boots, 97.5)))
+            summary.append(row)
+        return pd.DataFrame(summary)
+
+    def per_scan_table(self, n_boot=2000, boot_seed=0, save=True):
+        """One row per scan and component from the current masks (the rule NMF_comparison used): mask
+        pixels, scan pixels, fraction of the scan, mean coefficient over the scan and inside the mask, the
+        mask rule and the scan's weak-signal pixels. Per sample (subfolder) and component: the mean fraction
+        over its scans, the scan-to-scan SD and a bootstrap 95% interval of the mean (scans resampled with
+        replacement, seed boot_seed). Saved as CSV in the run folder."""
+        if not hasattr(self, "thresh_coeff_split"):
+            raise ValueError("No masks yet: run NMF_comparison first.")
+        rule = getattr(self, "mask_rule", "percentile")
+        table = self._scan_rows(self.thresh_coeff_split, rule, getattr(self, "weak_split", None))
+        summary = self._sample_summary(table, n_boot, boot_seed)
         self.scan_table, self.scan_summary = table, summary
-        self.scan_table_settings = {"mask_rule": "top %g%% of each component's coefficients, pooled over every loaded file"
-                                    % (100 - getattr(self, "percentile_threshold", np.nan)),
-                                    "n_boot": n_boot, "boot_seed": boot_seed}
+        info = getattr(self, "mask_settings", None) or {"rule": "percentile",
+                                                        "percentile_threshold": getattr(self, "percentile_threshold", np.nan)}
+        self.scan_table_settings = {"mask_rule": describe_rule(info), "n_boot": n_boot, "boot_seed": boot_seed}
         if save:
             table.to_csv(self.run_path("per_scan_table.csv"), index=False)
             summary.to_csv(self.run_path("per_sample_summary.csv"), index=False)
             if getattr(self, "run_record", None) is not None:
                 self.run_record.resolve(files=["per_scan_table.csv", "per_sample_summary.csv"], **self.scan_table_settings)
+        return table, summary
+
+
+    def mask_rule_comparison(self, rules=MASK_RULES, percentile_threshold=90, share_threshold=0.3, weak_floor=None,
+                             n_boot=2000, boot_seed=0, save=True):
+        """The per-scan table under each mask rule, side by side, from the current NMF fit. The masks in
+        use (from NMF_comparison) are not changed. weak_floor applies to the share and assign rules.
+        Saved as mask_rule_comparison.csv (one row per rule, scan and component) and
+        mask_rule_summary.csv (per rule, sample and component: mean, scan-to-scan SD, bootstrap 95%
+        interval) in the run folder. Returns (table, summary)."""
+        tables, settings = [], {}
+        for rule in rules:
+            masks, weak, info = self._component_masks(rule, percentile_threshold, share_threshold, weak_floor)
+            by_lv = [self._split_by_scan([m[..., lv] for m in masks]) for lv in range(self.num_comp)]
+            tables.append(self._scan_rows(by_lv, rule, self._split_by_scan(weak)))
+            settings[rule] = info["description"]
+        table = pd.concat(tables, ignore_index=True)
+        summary = self._sample_summary(table, n_boot, boot_seed, keys=("mask_rule", "sample", "component"))
+        self.rule_table, self.rule_summary, self.rule_settings = table, summary, settings
+        if save:
+            table.to_csv(self.run_path("mask_rule_comparison.csv"), index=False)
+            summary.to_csv(self.run_path("mask_rule_summary.csv"), index=False)
+            if getattr(self, "run_record", None) is not None and getattr(self, "_record_depth", 1) <= 1:
+                self.run_record.resolve(files=["mask_rule_comparison.csv", "mask_rule_summary.csv"], rules=settings)
         return table, summary
 
 
@@ -3948,13 +4030,22 @@ class radial_profile_analysis():
             if hasattr(self, 'nmf_params'):
                 params_str = ", ".join([f"{k}={v}" for k, v in self.nmf_params.items()])
                 report.append(f"- **Decomposition Parameters**: {params_str}")
-            if hasattr(self, 'percentile_threshold'):
+            if getattr(self, 'mask_settings', None):
+                report.append(f"- **Mask Rule**: {self.mask_settings['description']}")
+            elif getattr(self, 'percentile_threshold', None) is not None:
                 report.append(f"- **Coefficient Percentile Threshold**: {self.percentile_threshold}%")
             report.append("")
             
             # Compute and show the area occupancy table
             if hasattr(self, 'thresh_coeff_split') and self.thresh_coeff_split:
                 report.append("### Phase Area Occupancy Ratios")
+                if getattr(self, "mask_rule", "percentile") == "share":
+                    report.append("Each mask holds the pixels where the component's share of the signal reaches "
+                                  f"{self.mask_settings['share_threshold']:g}: the area where it is present. A pixel can "
+                                  "count for several components, so a row can add up to more than 100%.")
+                elif getattr(self, "mask_rule", "percentile") == "assign":
+                    report.append("Each pixel is given to the component with the largest share of its signal: the area "
+                                  "where it dominates. A row adds up to 100% less the weak-signal pixels.")
                 if getattr(self, "percentile_threshold", None) is not None:
                     report.append(f"Each mask is the top {100 - self.percentile_threshold:g}% of its component's coefficients, pooled over "
                                   f"every loaded file, so each column averages {100 - self.percentile_threshold:g}% over the files by "
@@ -4082,6 +4173,7 @@ class radial_profile_analysis():
 for _name in ("basic_setup", "center_beam_alignment_check", "NMF_decompose", "NMF_comparison", "effective_small_area",
               "small_area_investigation", "single_phase_investigation", "scattering_range_of_interest", "variance_map",
               "high_variance_map", "Xcorrel", "NMF_summary_save", "NMF_summary_save_specific", "summary_save",
-              "summary_save_specific", "sum_edx", "check_edx_energy", "per_scan_table", "component_sweep"):
+              "summary_save_specific", "sum_edx", "check_edx_energy", "per_scan_table", "component_sweep",
+              "mask_rule_comparison"):
     if hasattr(radial_profile_analysis, _name):
         setattr(radial_profile_analysis, _name, recorded(getattr(radial_profile_analysis, _name)))
