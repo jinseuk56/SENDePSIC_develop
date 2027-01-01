@@ -30,13 +30,56 @@ def _unit(v):
     return v / np.linalg.norm(v, axis=-1, keepdims=True)
 
 
-def laue_group(crystal, symprec=0.01):
-    """Rotation matrices of the Laue group in the crystal's Cartesian frame, with the point-group
-    symbol and crystal system. crystal: a py4DSTEM Crystal (positions in fractional coordinates)."""
+def read_crystal(cif_path):
+    """A CIF as a py4DSTEM Crystal in the conventional cell, or in the CIF's own cell when pymatgen finds no symmetry
+    (a cation spread over several orientations)."""
+    import py4DSTEM
+    try:
+        return py4DSTEM.process.diffraction.Crystal.from_CIF(cif_path)
+    except Exception:
+        return py4DSTEM.process.diffraction.Crystal.from_CIF(cif_path, conventional_standard_structure=False)
+
+
+def crystal_symmetry(crystal, symprec=0.01, heavy_symprec=0.1, heavy=True):
+    """The pymatgen symmetry analyzer of a py4DSTEM Crystal, and what it was read from ("all atoms" or "heavy atoms").
+
+    The organic cation of a hybrid perovskite is often written in one arbitrary orientation, or spread over
+    several, so the symmetry of all atoms can be none at all although the lattice that scatters is tetragonal or
+    cubic. For a structure with C and N, the symmetry is also read from its other atoms (Pb, I, Br, Cs; H, C
+    and N left out), which may sit up to heavy_symprec (Å) off their symmetric positions, and is used when it is
+    higher (heavy=False: never). symprec: the tolerance for all atoms. Raises ValueError when neither gives a symmetry."""
     from pymatgen.core import Lattice, Structure
     from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
-    structure = Structure(Lattice(np.asarray(crystal.lat_real)), list(crystal.numbers), np.asarray(crystal.positions))
-    analyzer = SpacegroupAnalyzer(structure, symprec=symprec)
+    lattice, numbers = Lattice(np.asarray(crystal.lat_real)), np.asarray(crystal.numbers).astype(int)
+    positions = np.asarray(crystal.positions)
+
+    def analyzer(keep, precision):
+        try:
+            a = SpacegroupAnalyzer(Structure(lattice, list(numbers[keep]), positions[keep]), symprec=precision)
+            a.get_point_group_symbol()
+            return a, len(a.get_point_group_operations())
+        except Exception:
+            return None, 0
+
+    found, order = analyzer(np.ones(len(numbers), dtype=bool), symprec)
+    source = "all atoms"
+    framework = ~np.isin(numbers, (1, 6, 7))
+    if heavy and {6, 7} <= set(numbers.tolist()) and framework.any():
+        a, n = analyzer(framework, heavy_symprec)
+        if n > order:
+            found, order, source = a, n, "heavy atoms"
+    if found is None:
+        raise ValueError("no symmetry found, neither from all atoms nor from the heavy atoms")
+    return found, source
+
+
+def laue_group(crystal, symprec=0.01):
+    """Rotation matrices of the Laue group in the crystal's Cartesian frame, with the point-group
+    symbol and crystal system. crystal: a py4DSTEM Crystal (positions in fractional coordinates). A crystal
+    planned by acom.plan_crystals keeps the symmetry its plan used."""
+    analyzer = getattr(crystal, "sendepsic_symmetry", None)
+    if analyzer is None:
+        analyzer, _ = crystal_symmetry(crystal, symprec)
     mats = [np.asarray(op.rotation_matrix, dtype=float) for op in analyzer.get_point_group_operations(cartesian=True)]
     group = []
     for m in mats + [-m for m in mats]:
@@ -172,9 +215,9 @@ def labels_from_winners(winners, datasets):
 
 
 def labels_from_margins(table, datasets):
-    """{dataset: phase} from the labels with margins (phase_analysis.label_with_margins: its table or the path
-    of labels_with_margins.csv), for per-area ACOM datasets named ..._sub_index_<i>_LV<j>_clustering. Only
-    labeled components get a phase: an undecided component, "no crystalline phase" or "no peak above the noise"
+    """{dataset: phase} from the labels with margins or the labels read together (phase_analysis.label_with_margins
+    or label_together: the table, or the path of labels_with_margins.csv or labels_together.csv), for per-area ACOM datasets named ..._sub_index_<i>_LV<j>_clustering. Only
+    labeled components get a phase: a component that is undecided, "not explained", "no crystalline phase" or "no peak above the noise"
     is left out, and phase_texture lists it as unlabeled."""
     import pandas as pd
     t = pd.read_csv(table) if isinstance(table, str) else table

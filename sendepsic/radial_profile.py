@@ -2256,8 +2256,15 @@ class radial_profile_analysis():
 
 
     def single_phase_investigation(self, visual=True, fig_save=False, dp_shape=[515, 515], crop_ind=[0, 515, 0, 515],
-                                   eps=4.5, min_sample=30, virtual_4D=True, diff_size=False, size_list=None, cut_too_large=None,
+                                   eps=4.5, min_sample=30, virtual_4D=True, diff_size=False, size_list=None, cut_too_large=2/3,
                                    boundary_method=None, fill_method=None, concave_ratio=None, save_figure=False):
+        """Groups each component's mask pixels of every scan into areas (DBSCAN: eps in pixels, min_sample),
+        fills each area's outline, and averages the profiles, spectra and patterns of the filled areas.
+
+        cut_too_large: an area whose filled outline covers more than this share of its scan is left out of every
+        average, and listed (printed, in too_large_areas and in the run record). Default 2/3 (owner, 20 Dec 2026):
+        DBSCAN joins a dense mask into one area over nearly the whole scan, which is not one crystal. None keeps
+        every area. The per-scan table's fractions come from the masks and are not changed."""
         if self.global_save:
             save_figure = True        
 
@@ -2282,6 +2289,7 @@ class radial_profile_analysis():
         self.mask_num_pixel = {}
         self.num_areas = {}
         self.failed_outlines = []
+        self.too_large_areas = []      # (scan, component, area number, pixels, share of the scan)
         self.cluster_settings_per_scan = []
         for s in range(len(self.subfolders)):
             if self.simult_edx and self.edx_range_flag:    
@@ -2415,7 +2423,11 @@ class radial_profile_analysis():
                             inside_points = np.argwhere(label_cluster == area_label).astype(int)
                             failed_outlines.append((lv+1, l+1, len(inside_points), type(err).__name__))
 
-                        if cut_too_large != None and len(inside_points) > int(cut_too_large*size*(size-1)):
+                        share = len(inside_points) / label_cluster.size
+                        if cut_too_large is not None and share > cut_too_large:
+                            self.too_large_areas.append((data_key, "LV%d" % (lv+1), l+1, len(inside_points), round(share, 3)))
+                            print("%s: LV%d area %d covers %.0f%% of the scan (%d pixels), more than the limit of %.0f%%, and is left out"
+                                  % (data_key, lv+1, l+1, 100*share, len(inside_points), 100*cut_too_large))
                             self.data_pos_pixel['sub_index_%d_LV%d'%(i+1, lv+1)].append([])
                         else:                           
                             ax.scatter(inside_points[:, 1], inside_points[:, 0], s=0.5, color=self.color_rep[lv+1], alpha=0.5)
@@ -2488,6 +2500,7 @@ class radial_profile_analysis():
         if getattr(self, "run_record", None) is not None:
             self.run_record.resolve(cluster_settings_per_scan=self.cluster_settings_per_scan,
                                     failed_outlines=self.failed_outlines,
+                                    cut_too_large=cut_too_large, too_large_areas=self.too_large_areas,
                                     areas_per_component={k: v for k, v in self.num_areas.items()})
 
 

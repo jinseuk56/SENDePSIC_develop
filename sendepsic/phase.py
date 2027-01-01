@@ -15,7 +15,7 @@ from .utils import (
 from .runrecord import new_run_dir, RunRecord, recorded
 from .labels import (fit_peaks, first_place, own_reflections, is_lookalike, seen, label_text, cif_library_id,
                      significant_peaks, measured_broadening, fit_q_factor, family_text, scaled_pair, scale_to_peaks,
-                     NO_PHASE, NO_PEAK, SIGNIFICANT)
+                     component_peaks, read_together, on_rings, NO_PHASE, NO_PEAK, NOT_EXPLAINED, SIGNIFICANT, RANDOM_DRAWS)
 from .reference import read_au_references, match_reference, au_ring_width
 
 
@@ -790,15 +790,177 @@ class phase_analysis:
                 self.run_record.resolve(labels_table="labels_with_margins.csv", status_counts=counts, **self.margin_settings)
         return table
 
-    def control_report(self, control, absent, save=True):
+    def label_together(self, num_peaks=3, prominence=None, significance=SIGNIFICANT, max_peaks=12, scale_bound=0.05,
+                       calibration_uncertainty=0.005, chance_limit=0.05, min_rings=3, min_intensity=0.02,
+                       ring_width=None, au_reference=None, width_factor=2.0, draws=RANDOM_DRAWS, seed=0, save=True):
+        """Labels that read all components of a sample together (see sendepsic.labels.read_together for the rule).
+        The Diff, Frequency and Median rules and label_with_margins are not changed.
+
+        num_peaks, prominence: the peaks of each component: its num_peaks (3) most prominent ones, and every
+          further clear peak up to max_peaks. prominence is find_peaks' threshold on the profile divided by its
+          maximum; None takes the one MMAD_matching used, or 1e-8. A clear peak stands `significance` (5) noise
+          levels above its surroundings. Weak peaks count as evidence for a structure. The clear ones among the
+          num_peaks most prominent decide the component's label; any other peak off the rings is only reported.
+        scale_bound: one q factor per structure (data q = factor x CIF q), shared by all components of the sample,
+          within 1 +- scale_bound.
+        calibration_uncertainty: a peak lies on a ring within its own position error and this fraction of q.
+        chance_limit: a structure is accepted when random rings would be explained as well in at most this share
+          of the draws, counting every structure tried. Each structure is tested on all rings and on the clear ones
+          alone, and both tries count.
+        min_rings: the fewest distinct rings of the sample an accepted structure must explain. Two rings do not
+          identify a structure.
+        min_intensity: the CIF's rings used: at least this fraction of its strongest in the crop. A component holds one or
+          a few reflection families, so a weak ring can be its main one (alpha-FAPbI3's {211} is 4% of the strongest).
+        ring_width, au_reference, width_factor: as in label_with_margins ("no crystalline phase"); where the ring
+          width is known, a single peak at least width_factor times as broad is left out too.
+        draws, seed: the random ring sets.
+        Saved as labels_together.csv, with every structure's test in labels_together_tests.csv; returns the table."""
+        import contextlib, io
+        if not hasattr(self, "profile") or not hasattr(self, "cif_files"):
+            raise ValueError("Run phase_matching_initialization first.")
+        ms = getattr(self, "matching_settings", None) or {}
+        step = getattr(self, "profile_step", None) or (ms.get("profile_step_list") or [None])[0]
+        if step is None:
+            raise ValueError("No profile step: give profile_step to phase_matching_initialization.")
+        if num_peaks < 1 or min_rings < 1:
+            raise ValueError("num_peaks and min_rings must be at least 1.")
+        if prominence is None:
+            prominence = ms.get("profile_prominence", 1e-8)
+        if ring_width is not None:
+            width_source = "declared"
+        elif au_reference is not None:
+            ref, _ = match_reference(step, read_au_references(au_reference))
+            ring_width = au_ring_width(ref["file"])["width"]
+            width_source = "Au scan %s" % os.path.basename(ref["file"])
+        else:
+            width_source = "not given: the no-crystalline-phase test is not applied"
+        q_lo, q_hi = self.crop[0] * step, (self.crop[1] - 1) * step
+        cifs = {os.path.basename(adr).split('.')[0]: adr for adr in self.cif_files}
+        reflections = {}
+        with contextlib.redirect_stdout(io.StringIO()):
+            for name in self.target_structures:
+                if name not in cifs:
+                    continue
+                q, inten = cif_rings(cifs[name], q_lo / (1 + scale_bound), q_hi / (1 - scale_bound))
+                inside = (q >= q_lo) & (q <= q_hi)
+                if inside.any():
+                    reflections[name] = q[inten >= min_intensity * inten[inside].max()]
+        if not reflections:
+            raise ValueError("None of the candidate structures has a ring in the crop.")
+
+        rows, tests = [], []
+        for i in range(self.num_sub):
+            sample, sample_name = "SI%d" % (i + 1), self.sample_names[i]
+            mine, comps = [], {}
+            for lv in range(self.num_comp):
+                line = np.asarray(self.profile[i * self.num_comp + lv], dtype=float)
+                comp = "LV%d" % (lv + 1)
+                row = {"sample": sample, "sample_name": sample_name, "component": comp, "fit_id": self.fit_id,
+                       "cif_library": self.cif_library_id,
+                       "frequency_label": getattr(self, "frequency_winners", {}).get(sample, {}).get(comp)}
+                mine.append(row)
+                fp = component_peaks(line, step, self.crop, prominence, num_peaks, max_peaks, significance)
+                if not len(fp["q"]):
+                    row.update(status="no profile", label="-", candidates="", reason="no peak in the crop (empty profile)")
+                    continue
+                clear = fp["clear"]
+                row.update(peaks=len(clear), clear_peaks=int(clear.sum()),
+                           peaks_q=", ".join("%.4f" % v for v in fp["q"]),
+                           peaks_error=", ".join("%.4f" % v for v in fp["q_error"]),
+                           peaks_significance=", ".join("%.1f" % v for v in fp["significance"]))
+                if not clear.any():
+                    row.update(status=NO_PEAK, label=NO_PEAK, candidates="",
+                               reason="no peak stands %g times the profile's noise above its surroundings" % significance)
+                elif ring_width is not None and fp["width"][clear].min() >= width_factor * ring_width:
+                    row.update(status=NO_PHASE, label=NO_PHASE, candidates="",
+                               reason="no clear peak is narrower than %g ring widths" % width_factor)
+                else:
+                    if ring_width is not None:     # a broad hump of the background is no ring
+                        sharp = fp["width"] < width_factor * ring_width
+                        fp = {k: v[sharp] for k, v in fp.items()}
+                    comps[comp] = fp
+            found, rounds, accepted = read_together(
+                comps, reflections, (q_lo + step, q_hi - step), step, scale_bound, calibration_uncertainty,
+                chance_limit, min_rings, draws, seed)
+            for n, info in enumerate(rounds):
+                for name, t in sorted(info["tests"].items(), key=lambda kv: (kv[1]["chance_all"], kv[1]["chance"])):
+                    tests.append({"sample": sample, "sample_name": sample_name, "fit_id": self.fit_id, "round": n + 1,
+                                  "structure": name, "cif_rings": len(reflections[name]), "rings": t["of"],
+                                  "explained": t["explained"], "q_factor": t["factor"], "chance": t["chance"],
+                                  "chance_all": t["chance_all"],
+                                  "explained_q": ", ".join("%.4f" % v for v in np.sort(info["rings"][t["on"]])),
+                                  "accepted": name == info["accepted"], "also_fits": name in info.get("rivals", []),
+                                  "ratio": t.get("ratio", np.nan)})
+            for row in mine:
+                if row["component"] not in comps:
+                    continue
+                r, fp = found[row["component"]], comps[row["component"]]
+                if r["structure"] is None:
+                    closest = []
+                    for name, f in accepted:
+                        on = on_rings(fp["q"], fp["q_error"], reflections[name], f, calibration_uncertainty)
+                        off = fp["q"][fp["decides"] & ~on]
+                        closest.append("%s leaves its clear peak%s at %s 1/Å" % (
+                            name, "" if len(off) == 1 else "s", ", ".join("%.4f" % v for v in off)))
+                    last = next((x["reason"] for x in reversed(rounds) if x["reason"]), "")
+                    status = NOT_EXPLAINED if accepted else "undecided"
+                    row.update(status=status, label=status if accepted else "undecided: no structure beats chance",
+                               candidates="", reason="; ".join(closest + ([last] if last else [])))
+                    continue
+                info = rounds[r["round"] - 1]
+                t = info["tests"][r["structure"]]
+                on = on_rings(fp["q"], fp["q_error"], reflections[r["structure"]], r["factor"], calibration_uncertainty)
+                names = [r["structure"]] + list(r["rivals"])
+                why = ["%s explains %d of the sample's %d distinct rings%s at one q factor of %.3f; random rings do as well in %s of "
+                       "the draws" % (r["structure"], t["explained"], t["of"], "" if t["of"] == len(info["rings"]) else " with a clear peak", r["factor"],
+                                      "under 0.1%" if t["chance_all"] < 0.001 else "%.1f%%" % (100 * t["chance_all"]))]
+                if r["rivals"]:
+                    why.append("%s explain%s it about as well" % (" and ".join(r["rivals"]), "s" if len(r["rivals"]) == 1 else ""))
+                off = fp["q"][~on]
+                if len(off):
+                    why.append("smaller peak%s off its rings: %s 1/Å" % ("" if len(off) == 1 else "s", ", ".join("%.4f" % v for v in off)))
+                status = "undecided" if r["rivals"] else "labeled"
+                label = label_text(status, names, r["structure"])
+                row.update(status=status, label=label, candidates=", ".join(sorted(names)), reason="; ".join(why),
+                           q_factor=r["factor"], peaks_on_rings=int(on.sum()), own_chance=r["own_chance"],
+                           sample_rings=t["of"], rings_explained=t["explained"], chance=t["chance_all"],
+                           round=r["round"])
+            rows += mine
+        columns = ["sample", "sample_name", "component", "fit_id", "cif_library", "frequency_label", "status", "label",
+                   "candidates", "reason", "q_factor", "peaks", "clear_peaks", "peaks_on_rings", "own_chance",
+                   "rings_explained", "sample_rings", "chance", "round", "peaks_q", "peaks_error", "peaks_significance"]
+        table = pd.DataFrame(rows, columns=columns)
+        self.together_labels = table
+        self.together_tests = pd.DataFrame(tests, columns=[
+            "sample", "sample_name", "fit_id", "round", "structure", "cif_rings", "rings", "explained", "q_factor", "chance",
+            "chance_all", "explained_q", "accepted", "also_fits", "ratio"])
+        self.together_settings = {"num_peaks": num_peaks, "prominence": prominence, "significance": significance,
+                                  "max_peaks": max_peaks, "scale_bound": scale_bound,
+                                  "calibration_uncertainty": calibration_uncertainty, "chance_limit": chance_limit,
+                                  "min_rings": min_rings, "min_intensity": min_intensity,
+                                  "ring_width": ring_width, "ring_width_source": width_source, "width_factor": width_factor,
+                                  "draws": draws, "seed": seed, "cif_library": self.cif_library_id}
+        if save and getattr(self, "run_dir", None):
+            table.to_csv(self.run_path("labels_together.csv"), index=False)
+            self.together_tests.to_csv(self.run_path("labels_together_tests.csv"), index=False)
+            if getattr(self, "_record_depth", 1) <= 1:
+                self.run_record.resolve(labels_table="labels_together.csv", tests_table="labels_together_tests.csv",
+                                        status_counts=table["status"].value_counts().to_dict(), **self.together_settings)
+        return table
+
+    def control_report(self, control, absent, label_rule="margins", save=True):
         """On declared control sample(s), every component whose label, or the structures that can come first,
         include a structure declared absent there; with today's Frequency label beside it.
-        control: sample name(s) (sample_names) or "SI#" label(s); absent: structure name(s)."""
-        if not hasattr(self, "margin_labels"):
-            raise ValueError("Run label_with_margins first.")
+        control: sample name(s) (sample_names) or "SI#" label(s); absent: structure name(s). label_rule: "margins"
+        (label_with_margins) or "together" (label_together)."""
+        table_of = {"margins": ("margin_labels", "label_with_margins"), "together": ("together_labels", "label_together")}
+        if label_rule not in table_of:
+            raise ValueError("label_rule: 'margins' or 'together'")
+        if not hasattr(self, table_of[label_rule][0]):
+            raise ValueError("Run %s first." % table_of[label_rule][1])
         control = [control] if isinstance(control, str) else list(control)
         absent = [absent] if isinstance(absent, str) else list(absent)
-        t = self.margin_labels
+        t = getattr(self, table_of[label_rule][0])
         unknown = [c for c in control if c not in set(t["sample"]) | set(t["sample_name"])]
         if unknown:
             raise ValueError("unknown control sample(s) %s; the samples are %s" % (unknown, list(t["sample_name"].unique())))
@@ -815,7 +977,7 @@ class phase_analysis:
         table = pd.DataFrame(rows, columns=["sample", "sample_name", "component", "today_label", "today_label_absent",
                                             "label", "label_absent", "candidates"])
         self.control_table = table
-        self.control_settings = {"control": control, "absent": absent}
+        self.control_settings = {"control": control, "absent": absent, "label_rule": label_rule}
         if save and getattr(self, "run_dir", None):
             table.to_csv(self.run_path("control_report.csv"), index=False)
             if getattr(self, "_record_depth", 1) <= 1:
@@ -1088,7 +1250,9 @@ class phase_analysis:
                 indv_data = sub_data[j]
                 small_area_indv = []
                 for lv in range(len(indv_data)):
-                    lv_data = indv_data['sub_index_%d_LV%d'%(i+1, lv+1)]
+                    # files written before the sub-index names call the entries 'nominal_LV#'
+                    name = 'sub_index_%d_LV%d'%(i+1, lv+1)
+                    lv_data = indv_data[name if name in indv_data else 'nominal_LV%d'%(lv+1)]
                     small_area_lv = []
                     # print(len(lv_data))
                     for cluster in lv_data:
@@ -1621,6 +1785,34 @@ class phase_analysis:
                 report.append("\n".join(lines_))
             report.append("")
 
+        def cell(v):
+            return "-" if v is None or (isinstance(v, float) and not np.isfinite(v)) or v == "" else str(v)
+        if getattr(self, "together_labels", None) is not None and len(self.together_labels):
+            t, st = self.together_labels, self.together_settings
+            report.append("## Labels from All Components Together")
+            report.append(f"The components of a sample are read together. Each component gives its {st['num_peaks']} most prominent peaks "
+                          f"and every further clear peak ({st['significance']:g} noise levels or more). For each structure, one q factor within "
+                          f"{100 * st['scale_bound']:g}% is shared by all components. A structure is accepted when it explains at least "
+                          f"{st['min_rings']} distinct rings of the sample and random rings would be explained as well in at most "
+                          f"{100 * st['chance_limit']:g}% of {st['draws']} draws, counting every structure tried. A component gets the label when "
+                          f"the clear ones among its {st['num_peaks']} most prominent peaks lie on the structure's rings, each within its own position error and "
+                          f"{100 * st['calibration_uncertainty']:g}% of q"
+                          + f". CIF library `{st['cif_library']}`. Full tables: labels_together.csv, labels_together_tests.csv.")
+            report.append("- " + "; ".join("%s: %d" % (k, v) for k, v in t["status"].value_counts().items()))
+            headers = ["Sample", "Component", "Label", "Frequency Label (Today)", "q Factor", "Own Peaks on Rings", "Sample Rings Explained",
+                       "Chance", "Why"]
+            lines_ = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
+            for _, r in t.iterrows():
+                fitted = np.isfinite(r["q_factor"]) if isinstance(r["q_factor"], (int, float)) else False
+                lines_.append("| " + " | ".join([
+                    str(r["sample_name"]), str(r["component"]), str(r["label"]), cell(r["frequency_label"]),
+                    "%.3f" % r["q_factor"] if fitted else "-",
+                    "%d of %d" % (r["peaks_on_rings"], r["peaks"]) if fitted else "-",
+                    "%d of %d" % (r["rings_explained"], r["sample_rings"]) if fitted else "-",
+                    "%.1f%%" % (100 * r["chance"]) if fitted else "-", cell(r["reason"])]) + " |")
+            report.append("\n".join(lines_))
+            report.append("")
+
         if getattr(self, "margin_labels", None) is not None and len(self.margin_labels):
             t, st = self.margin_labels, self.margin_settings
             counts = t["status"].value_counts()
@@ -1660,8 +1852,6 @@ class phase_analysis:
                        "q Factor", "Reflection Family", "Why"]
             lines_ = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
 
-            def cell(v):
-                return "-" if v is None or (isinstance(v, float) and not np.isfinite(v)) or v == "" else str(v)
             for _, r in t.iterrows():
                 m = r.get("margin")
                 margin = "-" if m is None or not np.isfinite(m) else "%.4f" % m
@@ -1790,5 +1980,5 @@ class phase_analysis:
 # Steps whose settings go into the run record.
 for _name in ("phase_matching_initialization", "MMAD_matching", "best_match_diff", "best_match_frequency",
               "best_match_median", "neighbor_phase_initialization", "closest_neighbor_analysis", "lookalike_report",
-              "label_with_margins", "control_report"):
+              "label_with_margins", "label_together", "control_report"):
     setattr(phase_analysis, _name, recorded(getattr(phase_analysis, _name)))

@@ -5,9 +5,10 @@ scan under the run's mask rule), the phase label and the ACOM orientations.
   the run's area patterns) must come from the same NMF fit. Inputs from different fits are refused, naming
   the fit IDs, unless allow_mixed=True is given with a reason. An input without a fit ID (made before fit IDs
   were recorded) gives a warning, since it cannot be checked.
-- Labels: label_rule="margins" (default) takes the labels with margins (phase_analysis.label_with_margins).
-  A component "undecided between X and Y" gets an orientation cell for each candidate; "no crystalline
-  phase" and "no peak above the noise" get none. "median", "frequency" and "diff" take today's rules, and
+- Labels: label_rule="together" (default) takes the labels read from all components of a sample together
+  (phase_analysis.label_together), "margins" the labels that judge each component alone (label_with_margins).
+  A component "undecided between X and Y" gets an orientation cell for each candidate; "not explained", "no
+  crystalline phase" and "no peak above the noise" get none. "median", "frequency" and "diff" take today's rules, and
   "today" the order the synthesis used before (Median, else Frequency, else Diff, else the first setting).
 - Orientations, each component's own: from per-area ACOM results (datasets
   <run>_2D_DP_sub_index_<i>_LV<j>_clustering, saved with acom.area_result_entries), a component's cell in a
@@ -26,7 +27,9 @@ import pandas as pd
 from . import texture
 from .runrecord import RunRecord, new_run_dir
 
-LABEL_RULES = ("margins", "median", "frequency", "diff", "today")
+TABLE_RULES = {"together": ("together_labels", "label_together", "labels read together"),
+               "margins": ("margin_labels", "label_with_margins", "labels with margins")}
+LABEL_RULES = ("together", "margins", "median", "frequency", "diff", "today")
 COLUMNS = ["Sample", "Scan", "Component", "Label", "Label From", "Area %", "Orientation From",
            "Beam (Out-of-Plane)", "Scan x (In-Plane)"]
 
@@ -54,10 +57,9 @@ def phase_infos(cif_paths, min_correlation=0.0):
     """{crystal name (the CIF's file name, as in the ACOM result): phase_info}."""
     infos = {}
     if cif_paths:
-        import py4DSTEM
         for cif_path in cif_paths:
             name = os.path.basename(cif_path).split(".")[0]
-            infos[name] = phase_info(py4DSTEM.process.diffraction.Crystal.from_CIF(cif_path), min_correlation)
+            infos[name] = phase_info(texture.read_crystal(cif_path), min_correlation)
     return infos
 
 
@@ -177,27 +179,28 @@ def _diff_label(pa, i, lv_name):
     return None, None
 
 
-def component_labels(pa, num_sub, num_comp, label_rule="margins"):
+def component_labels(pa, num_sub, num_comp, label_rule="together"):
     """{(sample index from 0, "LV#"): (label text, crystals for the orientation cells, where the label comes from)}."""
     if label_rule not in LABEL_RULES:
         raise ValueError("label_rule: one of %s" % ", ".join(LABEL_RULES))
     out = {}
     if pa is None:
         return out
-    if label_rule == "margins":
-        t = getattr(pa, "margin_labels", None)
+    if label_rule in TABLE_RULES:
+        attribute, method, name = TABLE_RULES[label_rule]
+        t = getattr(pa, attribute, None)
         if t is None or not len(t):
-            raise ValueError("label_rule='margins' needs the labels with margins: run phase_analysis.label_with_margins "
-                             "first, or pass label_rule='today' for the labels the synthesis gave before.")
+            raise ValueError("label_rule=%r needs the %s: run phase_analysis.%s first, or pass label_rule='today' for the "
+                             "labels the synthesis gave before." % (label_rule, name, method))
         for _, r in t.iterrows():
             i = int(str(r["sample"])[2:]) - 1
             if r["status"] == "labeled":
                 phases = [str(r["label"])]
             elif r["status"] == "undecided":
-                phases = [c for c in str(r["candidates"]).split(", ") if c]
+                phases = [c for c in str(r["candidates"]).split(", ") if c and c != "nan"]
             else:
                 phases = []
-            out[(i, str(r["component"]))] = (str(r["label"]), phases, "labels with margins")
+            out[(i, str(r["component"]))] = (str(r["label"]), phases, name)
         return out
     attr = {"median": "median_winners", "frequency": "frequency_winners"}
     if label_rule in attr and not getattr(pa, attr[label_rule], None):
@@ -281,7 +284,7 @@ def mask_rule_text(rpa):
     return "percentile" + ("" if thr is None else ": top %g%% of each component's coefficients" % (100 - thr))
 
 
-def synthesis_table(rpa, pa, acom=None, cif_paths=None, min_correlation=0.0, label_rule="margins", allow_mixed=False,
+def synthesis_table(rpa, pa, acom=None, cif_paths=None, min_correlation=0.0, label_rule="together", allow_mixed=False,
                     reason=None, infos=None):
     """The synthesis table (one row per scan and component, COLUMNS) and what made it (a dict: fit IDs, mask
     rule, label rule, CIF library, ACOM settings). rpa, pa: the radial and phase analyses (or their pickles);
@@ -316,7 +319,7 @@ def synthesis_table(rpa, pa, acom=None, cif_paths=None, min_correlation=0.0, lab
             if k in st:
                 acom_settings.setdefault(k, set()).add(str(st[k]))
     info = {"fit": fit, "mask_rule": mask_rule_text(rpa), "label_rule": label_rule,
-            "label_settings": getattr(pa, "margin_settings", None) if label_rule == "margins" else None,
+            "label_settings": getattr(pa, {"margins": "margin_settings", "together": "together_settings"}.get(label_rule, ""), None),
             "cif_library": getattr(pa, "cif_library_id", None), "acom_datasets": len(areas),
             "acom_settings": {k: sorted(v) for k, v in acom_settings.items()},
             "acom_crystals": sorted(infos), "min_correlation": min_correlation}
@@ -330,13 +333,13 @@ def _markdown(table):
 
 
 def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='cubic', num_clusters=2, cif_paths=None,
-                                       min_correlation=0.0, label_rule="margins", allow_mixed=False, reason=None,
+                                       min_correlation=0.0, label_rule="together", allow_mixed=False, reason=None,
                                        output_dir=None, save=True):
     """The synthesis report (Markdown): per scan and component, the area share under the run's mask rule, the
     phase label and the component's own orientations (see the module's docstring and synthesis_table).
     acom_pkl_path: ACOM_result.pkl (per-area or whole-scan results) or None. cif_paths: the CIFs ACOM matched
-    with; without them the orientation cells read "N/A (pass cif_paths)". label_rule: "margins" (default),
-    "median", "frequency", "diff" or "today". allow_mixed, reason: join inputs from different fits anyway.
+    with; without them the orientation cells read "N/A (pass cif_paths)". label_rule: "together" (default),
+    "margins", "median", "frequency", "diff" or "today". allow_mixed, reason: join inputs from different fits anyway.
     save: write synthesis_table.csv, synthesis_report.md and run_record.json into a new run folder under
     output_dir (the working folder by default). crystal_system and num_clusters are kept for older calls and
     unused."""
@@ -353,7 +356,14 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
     if fit["missing"]:
         report.append(f"- **No fit ID recorded** (not checked): {', '.join(fit['missing'])}")
     report.append(f"- **Area %**: the component's mask pixels over the scan's pixels; mask rule {info['mask_rule']}")
-    if label_rule == "margins":
+    if label_rule == "together":
+        st = info["label_settings"] or {}
+        report.append("- **Labels**: read from all components of a sample together (label_together"
+                      + (f"; one q factor per structure within {100 * st['scale_bound']:g}%, chance at most "
+                         f"{100 * st['chance_limit']:g}%" if "chance_limit" in st else "")
+                      + "). \"Undecided between X and Y\" gets an orientation cell for each candidate; \"not explained\", \"no "
+                        "crystalline phase\" and \"no peak above the noise\" get none")
+    elif label_rule == "margins":
         st = info["label_settings"] or {}
         report.append("- **Labels**: labels with margins (label_with_margins"
                       + (f"; q factor within {100 * st['scale_bound']:g}%" if "scale_bound" in st else "")
@@ -379,7 +389,7 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
                "it does not. Orientation From says which patterns were used.", "", _markdown(table), ""]
 
     report.append("## 3. Summary by Phase")
-    decided = table[table["Label"].map(lambda s: not str(s).startswith(("undecided", "no "))
+    decided = table[table["Label"].map(lambda s: not str(s).startswith(("undecided", "no ", "not explained"))
                                        and s not in ("Unknown Phase", "Unknown", "-"))]
     if len(decided):
         counts = decided.groupby("Label").size().sort_values(ascending=False)

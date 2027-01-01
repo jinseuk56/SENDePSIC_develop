@@ -19,7 +19,9 @@ cell is planted 3% larger than the data's is reported with its q factor and stil
 takes its own q factor within 5% in the first-place test too), a component whose peaks are orders of one reflection
 is flagged, and the instrument's ring width is read correctly from a planted Au scan. The synthesis guarantees
 check that each component's orientations come from its own areas (per-area and whole-scan ACOM results, planted
-orientations) and that the synthesis refuses an NMF run and phase labels from different fits.
+orientations) and that the synthesis refuses an NMF run and phase labels from different fits. The labels read from
+all components of a sample together (label_together) are scored on the same planted scans, on planted components
+that show only two or three rings each, and on random rings.
 """
 import warnings
 import contextlib
@@ -182,8 +184,8 @@ def _label_components(run, cif_dir, sample_index):
     return {comps[k]: pa.frequency_winners["SI1"].get("LV%d" % (k + 1)) for k in range(len(comps))}
 
 
-def _margin_labels(run, cif_dir, sample_index, candidates=("A", "B")):
-    """Labels with margins (sendepsic.labels) of one sample's components, from their mask-mean profiles, with
+def _margin_labels(run, cif_dir, sample_index, candidates=("A", "B"), rule="margins"):
+    """Labels with margins (or, rule="together", the labels read together; sendepsic.labels) of one sample's components, from their mask-mean profiles, with
     the planted rings' width declared as the ring width. Returns {component: row of the label table}."""
     from .phase import phase_analysis
     profiles, comps = [], []
@@ -201,8 +203,68 @@ def _margin_labels(run, cif_dir, sample_index, candidates=("A", "B")):
     _quiet(pa.MMAD_matching, profile_step_list=None, profile_step_sig_figs=[3], profile_prominence=1e-6, max_num_peaks=3,
            xrd_step_list=[0.0005], xrd_broadening_list=[0.006], xrd_prominence_list=[0.005], num_good_match=2)
     _quiet(pa.best_match_frequency)
-    table = _quiet(pa.label_with_margins, ring_width=PLANTED_RING_WIDTH)
+    table = _quiet(pa.label_with_margins if rule == "margins" else pa.label_together, ring_width=PLANTED_RING_WIDTH)
     return {comps[k]: r for k, (_, r) in enumerate(table.iterrows())}
+
+
+def _ring_profile(q, rings, heights, sigma=0.006, noise=0.002, rng=None):
+    """A planted component profile: Gaussian rings on the diffuse hump, with noise."""
+    line = sum(h * np.exp(-0.5 * ((q - g) / sigma) ** 2) for g, h in zip(rings, heights))
+    line = line + 0.2 * synthetic.diffuse_profile(q)
+    return np.clip(line + (0 if rng is None else noise * rng.normal(size=q.size)), 0, None)
+
+
+FEW_RINGS_FACTOR = 1.015       # the planted components' rings sit 1.5% off A's CIF
+FOREIGN_RINGS = ((0.300, 0.470), (0.325, 0.660))   # two components on no ring of A or B
+
+
+def few_ring_profiles(seed=0):
+    """Seven planted components as the films give them: five show two clear rings of A and a weak third one
+    (n2 of its rings sqrt(n2)/a), two show rings of neither A nor B. Returns (profiles, what each is)."""
+    q = np.arange(LENGTH) * STEP
+    rng = np.random.default_rng(seed)
+    ring = lambda n2: FEW_RINGS_FACTOR * np.sqrt(n2) / PHASES["A"]
+    shown = [(1, 4, 2), (2, 8, 3), (3, 6, 1), (4, 1, 5), (5, 2, 6)]
+    profiles = [_ring_profile(q, [ring(n) for n in s], (1.0, 0.15, 0.012), rng=rng) for s in shown]
+    profiles += [_ring_profile(q, f, (1.0, 0.15), rng=rng) for f in FOREIGN_RINGS]
+    return np.array(profiles), ["A"] * len(shown) + ["none"] * len(FOREIGN_RINGS)
+
+
+def few_ring_labels(out_dir, cif_dir, candidates=("A", "B", "A_big", "A_10pct"), seed=0):
+    """The planted few-ring components labeled with both rules: (labels with margins, labels read together, truth)."""
+    from .phase import phase_analysis
+    profiles, truth = few_ring_profiles(seed)
+    pa = _quiet(phase_analysis, output_dir=os.path.join(out_dir, "runs_few_rings"))
+    _quiet(pa.phase_matching_initialization, str_path=[os.path.join(cif_dir, n + ".cif") for n in candidates],
+           target_structures=list(candidates), profile=profiles, num_comp=len(profiles), num_sub=1,
+           crop_q=[0.15, Q_RANGE[1]], profile_step=STEP)
+    _quiet(pa.MMAD_matching, profile_step_list=None, profile_step_sig_figs=[3], profile_prominence=1e-6, max_num_peaks=3,
+           xrd_step_list=[0.0005], xrd_broadening_list=[0.006], xrd_prominence_list=[0.005], num_good_match=2)
+    _quiet(pa.best_match_frequency)
+    return (_quiet(pa.label_with_margins, ring_width=PLANTED_RING_WIDTH),
+            _quiet(pa.label_together, ring_width=PLANTED_RING_WIDTH), truth)
+
+
+def random_ring_samples(cif_dir, samples=100, components=7, candidates=("A", "B", "A_big"), draws=400, seed=0):
+    """The share of samples made of random rings in which a structure is accepted (any label is wrong)."""
+    from .labels import read_together
+    from .utils import cif_rings
+    lo, hi = 0.15, Q_RANGE[1]
+    refl = {n: cif_rings(os.path.join(cif_dir, n + ".cif"), lo / 1.05, hi / 0.95)[0] for n in candidates}
+    rng = np.random.default_rng(seed)
+    wrong = 0
+    for _ in range(samples):
+        comps = {}
+        for c in range(components):
+            while True:
+                q = rng.uniform(lo + STEP, hi - STEP, 3)
+                if np.min(np.diff(np.sort(q))) > 2 * STEP:
+                    break
+            comps["LV%d" % (c + 1)] = {"q": q, "q_error": np.array([1e-4, 1e-3, 5e-3]), "significance": np.array([300.0, 20.0, 1.5]),
+                                       "clear": np.array([True, True, False])}
+        rows, _, _ = read_together(comps, refl, (lo + STEP, hi - STEP), STEP, draws=draws)
+        wrong += any(r["structure"] is not None for r in rows.values())
+    return wrong / samples
 
 
 def _family_labels(out_dir, cif_dir):
@@ -266,7 +328,8 @@ def planted_synthesis_inputs(fit_id="planted"):
                           mask_settings={"description": "planted masks"})
     labels = pd.DataFrame([dict(sample="SI1", sample_name="x", component="LV%d" % k, status="labeled", label="A",
                                 candidates="A", fit_id=fit_id) for k in (1, 2)])
-    pa = SimpleNamespace(margin_labels=labels, fit_id=fit_id, margin_settings={"scale_bound": 0.05},
+    pa = SimpleNamespace(margin_labels=labels, together_labels=labels.copy(), fit_id=fit_id,
+                         margin_settings={"scale_bound": 0.05}, together_settings={"scale_bound": 0.05, "chance_limit": 0.05},
                          cif_library_id="planted-library")
     per_area = {}
     areas = {1: [((0, 0, 1), 0, 0, 300), ((0, 1, 1), 0, 1, 100), ((0, 0, 1), 1, 0, 200)],
@@ -323,6 +386,7 @@ def _phase_of_run(run, cif_dir, candidates=("A", "B")):
            xrd_step_list=[0.0005], xrd_broadening_list=[0.006], xrd_prominence_list=[0.005], num_good_match=2)
     _quiet(pa.best_match_frequency)
     _quiet(pa.label_with_margins, ring_width=PLANTED_RING_WIDTH)
+    _quiet(pa.label_together, ring_width=PLANTED_RING_WIDTH)
     return pa
 
 
@@ -626,6 +690,34 @@ def run_guarantees(out_dir):
         "; ".join("%s: %s (%s)" % (n, f or "not flagged", lab) for n, f, lab in zip(names, flags, fam["label"])),
         "-", "planted profiles matched against A and B: B's (100) ring at %s 1/Å with its second and third orders "
         "only, and the whole A and B patterns, each on the diffuse hump with noise" % ", ".join("%g" % g for g in FAMILY))
+
+    # the components of a sample read together: the planted scans, components with few rings, random rings
+    wrong, parts = [], []
+    for run, samples, phases in ((r1, (0, 1), phases1), (r5, (1,), phases5)):
+        for si in samples:
+            for lv, r in sorted(_margin_labels(run, cif_dir, si, rule="together").items()):
+                name = "%s LV%d (%s)" % (run.subfolders[si], lv + 1, phases[lv])
+                parts.append("%s: %s" % (name, r["label"]))
+                if r["label"] != expect[phases[lv]] and not (run is r5 and r["label"] != "B"):
+                    wrong.append(name)
+    add("Read together, planted phases get their labels", "percentile", True, _status(not wrong),
+        ("as planted" if not wrong else "wrong: " + ", ".join(wrong)) + "; " + "; ".join(parts), "-",
+        "samples x and y, and the control c (no B; scored for B only); candidates A and B")
+    alone, together, truth = few_ring_labels(out_dir, cif_dir)
+    right = [r["label"] == "A" if w == "A" else r["status"] != "labeled" for (_, r), w in zip(together.iterrows(), truth)]
+    factor = [float(r["q_factor"]) for (_, r), w in zip(together.iterrows(), truth) if w == "A" and r["label"] == "A"]
+    ok = all(right) and all(abs(f - FEW_RINGS_FACTOR) <= 0.003 for f in factor)
+    add("Components with few rings are labeled when read together", "-", None, _status(ok),
+        "%d of %d right, shared q factor %s (planted %.3f): %s | with margins, each alone: %s" % (
+            sum(right), len(right), "/".join(sorted({"%.3f" % f for f in factor})) or "-", FEW_RINGS_FACTOR,
+            "; ".join("%s (%s): %s" % (r["component"], w, r["label"]) for (_, r), w in zip(together.iterrows(), truth)),
+            "; ".join("%s: %s" % (r["component"], r["label"]) for _, r in alone.iterrows())), "-",
+        "five components with two clear rings and a weak third ring of A, 1.5% off A's CIF, and two on no ring of A or B; "
+        "candidates A, B, A_big (a cell twice A's, whose rings include all of A's) and A_10pct")
+    share = random_ring_samples(cif_dir)
+    add("Random rings get no label", "-", None, _status(share <= 0.10),
+        "a structure accepted in %.0f%% of 100 samples of seven components with random rings" % (100 * share), "-",
+        "chance limit 5%, counting every structure tried; 100 samples can show up to 10% by counting scatter")
 
     # the synthesis: each component's orientations come from its own areas
     cells = _synthesis_orientations(cif_dir)
