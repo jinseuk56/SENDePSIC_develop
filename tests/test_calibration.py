@@ -122,7 +122,7 @@ def check_scan_step(tmp):
     np.random.seed(0)
     run.NMF_decompose(2, verbose=False)
     run.NMF_comparison(percentile_threshold=50, visual_individual=False)
-    run.single_phase_investigation(visual=False, eps=1.5, min_sample=4, virtual_4D=False,
+    run.single_phase_investigation(visual=False, eps=1.5, min_sample=4, virtual_4D=False, average_over="areas",
                                    boundary_method="custom", fill_method="path")
     plt.close("all")
     assert [e["min_sample"] for e in run.cluster_settings_per_scan] == [4, 4]

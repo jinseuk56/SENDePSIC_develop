@@ -21,7 +21,9 @@ is flagged, and the instrument's ring width is read correctly from a planted Au 
 check that each component's orientations come from its own areas (per-area and whole-scan ACOM results, planted
 orientations) and that the synthesis refuses an NMF run and phase labels from different fits. The labels read from
 all components of a sample together (label_together) are scored on the same planted scans, on planted components
-that show only two or three rings each, and on random rings.
+that show only two or three rings each, and on random rings. The grain-size guarantee compares a phase's averaged
+profile in films with large, small and rare small grains with the planted one, averaged over the mask pixels and over
+the areas.
 """
 import warnings
 import contextlib
@@ -75,7 +77,7 @@ RULE_SETTINGS = {"percentile_threshold": 90, "share_threshold": 0.3, "weak_measu
 CALIBRATION_ERROR = 0.02       # the planted scan's q step is 2% off its Au reference
 SHARE_SCAN = (0.15, 0.2, 0.25, 0.3, 0.4)
 TOLERANCES = {"same_seed": 0.0, "scan_order": 0.005, "planted": 0.05, "intensity": 0.02, "intensity_relative": 0.10,
-              "joined_sample": 0.01}
+              "joined_sample": 0.01, "grain_size": 0.04}
 
 
 def _quiet(fn, *args, **kwargs):
@@ -296,6 +298,68 @@ def leader_samples(cif_dir, samples=40, components=7, draws=400, seed=0):
             out.append((status, r["structure"], sorted([r["structure"]] + list(r["rivals"])) if r["structure"] else [],
                         lp["leading_phase"], lp["lead"]))
     return out
+
+
+# three films with the same phase A in large, small and rare small grains: A's area fraction and the size of its regions
+# (synthetic.label_map's smooth, pixels); B covers 30% of each
+GRAIN_FILMS = {"large grains": (0.10, 3.0), "small grains": (0.10, 0.8), "rare small grains": (0.03, 0.8)}
+
+
+def grain_size_profiles(out_dir, seed=0):
+    """Phase A's averaged profile in GRAIN_FILMS, fitted together (three 64 x 64 scans a film, every grain with its own
+    ring heights), averaged over the mask pixels and over the areas (DBSCAN and outlines, the notebooks' settings).
+    Returns a table: film, average_over, left_out (share of the mask pixels in no area), false_left_out (share of
+    these that are not A), error (difference from the mean of the planted A pixels without noise, at the best common
+    scale, RMS over q, relative to the strongest ring; nan without pixels) and label (read together, candidates A and B)."""
+    from .phase import phase_analysis
+    q, rng = np.arange(LENGTH) * STEP, np.random.default_rng(seed)
+    root, truth, is_a = os.path.join(out_dir, "data_grains"), {}, {}
+    for k, (film, (fraction, smooth)) in enumerate(GRAIN_FILMS.items()):
+        total, is_a[film] = [], []
+        for d in range(3):
+            dt = "202602%02d_00000%d" % (k + 1, d + 1)
+            labels = synthetic.label_map((64, 64), {"A": fraction, "B": 0.30}, rng, smooth=smooth)
+            clean = synthetic.write_scan(os.path.join(root, film, dt), dt, labels, PHASES, q, noise=0.05, rng=rng, grain_spread=0.7)
+            is_a[film].append(labels == "A")
+            total.append(clean[labels == "A"])
+        truth[film] = np.concatenate(total).mean(axis=0) - synthetic.diffuse_profile(q)
+    films = list(GRAIN_FILMS)
+    run = _analyse(root, films, os.path.join(out_dir, "runs_grains"), seed=1)
+    lv = _component_phase(run).index("A")
+    cif_dir = os.path.join(out_dir, "data_grains_cif")
+    os.makedirs(cif_dir, exist_ok=True)
+    for name, a in PHASES.items():
+        synthetic.write_cubic_cif(os.path.join(cif_dir, name + ".cif"), a)
+    lo, hi = int(round(Q_RANGE[0] / STEP)), int(round(Q_RANGE[1] / STEP))
+    rows = []
+    for over in ("mask", "areas"):
+        _quiet(run.single_phase_investigation, visual=False, virtual_4D=False, areas=True, average_over=over, eps=4.0,
+               min_sample=20, boundary_method="custom", fill_method="path")
+        keys = ["sub_index_%d_LV%d" % (i + 1, l + 1) for i in range(len(films)) for l in range(run.num_comp)]
+        profiles = np.array([run.mean_rvp[k] / max(run.num_pixel[k], 1) for k in keys])
+        pa = _quiet(phase_analysis, output_dir=os.path.join(out_dir, "runs_grains", "phase"))
+        _quiet(pa.phase_matching_initialization, str_path=[os.path.join(cif_dir, n + ".cif") for n in PHASES],
+               target_structures=list(PHASES), profile=profiles, num_comp=run.num_comp, num_sub=len(films),
+               crop_q=[0.15, Q_RANGE[1]], profile_step=STEP, sample_names=films, averaged_over=over)
+        labels = _quiet(pa.label_together, ring_width=PLANTED_RING_WIDTH).set_index(["sample_name", "component"])["label"]
+        for i, film in enumerate(films):
+            key = "sub_index_%d_LV%d" % (i + 1, lv + 1)
+            error = np.nan
+            if run.num_pixel[key]:
+                p, t = (run.mean_rvp[key] / run.num_pixel[key] - synthetic.diffuse_profile(q))[lo:hi], truth[film][lo:hi]
+                error = float(np.sqrt(np.mean((p / ((p @ t) / (t @ t)) - t) ** 2)) / t.max())
+            out = false = 0
+            for j in range(3):
+                mask = np.asarray(run.thresh_coeff_split[lv][i][j]) > 0
+                inside = np.zeros_like(mask)
+                for points in run.pos_lv_pixel_split[i][j][key]:
+                    if len(points):
+                        inside[points[:, 0], points[:, 1]] = True
+                out += int((mask & ~inside).sum())
+                false += int((mask & ~inside & ~is_a[film][j]).sum())
+            rows.append(dict(film=film, average_over=over, left_out=out / run.component_num_pixel[key],
+                             false_left_out=false / max(out, 1), error=error, label=labels[(film, "LV%d" % (lv + 1))]))
+    return pd.DataFrame(rows)
 
 
 def _family_labels(out_dir, cif_dir):
@@ -765,6 +829,20 @@ def run_guarantees(out_dir):
             100 * np.mean([x[3] == "A" for x in alike]) if alike else 0), "-",
         "40 samples of seven components on A's rings, candidates A, B, A_big and A_2pct; the toy CIFs give no lead "
         "of 3× or more, so how often a large lead is right is measured on the AM paper's CIFs (labels.LEAD_GUIDE)")
+
+    # the averaged profile of a phase does not depend on how large its grains are
+    grains = grain_size_profiles(out_dir)
+    for over, name in (("mask", "mask pixels"), ("areas", "areas")):
+        g = grains[grains["average_over"] == over]
+        ok = bool((g["error"] <= TOLERANCES["grain_size"]).all() and (g["label"] == "A").all())
+        add("A phase's averaged profile does not depend on its grain size", "percentile, averaged over " + name, True, _status(ok),
+            "; ".join("%s: %s, label %s" % (r["film"], "%.1f%% off the planted profile" % (100 * r["error"]) if np.isfinite(r["error"])
+                                            else "no profile", r["label"]) for _, r in g.iterrows())
+            + (" | mask pixels in no area: " + ", ".join("%.0f%% (%.0f%% of them truly A)" % (100 * r["left_out"], 100 * (1 - r["false_left_out"]))
+                                                         for _, r in g.iterrows()) if over == "areas" else ""),
+            "-" if over == "mask" else "nothing: the averages use the mask pixels now; areas serve the patterns saved per grain",
+            "A in large grains (10% of the film), small grains (10%) and rare small grains (3%), B 30%, three 64 x 64 scans "
+            "a film, every grain with its own ring heights; areas with eps 4 and min_sample 20; limit " + "%g%%" % (100 * TOLERANCES["grain_size"]))
 
     # the synthesis: each component's orientations come from its own areas
     cells = _synthesis_orientations(cif_dir)

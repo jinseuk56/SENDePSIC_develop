@@ -17,7 +17,7 @@ import json
 import os
 
 import numpy as np
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter, label as connected_regions
 
 # h^2 + k^2 + l^2 values a simple cubic lattice has (7, 15 and 23 cannot be written as a sum of three squares)
 _SIMPLE_CUBIC_N = [n for n in range(1, 40) if any(h * h + k * k + l * l == n for h in range(7) for k in range(7) for l in range(7))]
@@ -43,7 +43,7 @@ def diffuse_profile(q, center=0.32, width=0.09):
 
 def label_map(shape, fractions, rng, smooth=2.5):
     """Regions with exactly the given area fractions ({name: fraction}; the rest is "none"), as blobs:
-    pixels are ranked by a smoothed random field and handed out in that order."""
+    pixels are ranked by a smoothed random field and handed out in that order. smooth (pixels) sets the blobs' size."""
     field = gaussian_filter(rng.normal(size=shape), smooth).ravel()
     order = np.argsort(field)
     labels = np.full(field.size, "none", dtype=object)
@@ -59,13 +59,15 @@ VACUUM_LEVEL = 0.05   # a vacuum pixel's hump and baseline, relative to the othe
 
 
 def write_scan(folder, datetime, labels, phases, q, scale=1.0, noise=0.02, rng=None, scan_step=6.25, mixtures=None,
-               file_step=None):
+               file_step=None, grain_spread=0.0):
     """Write one planted scan. phases: {name: lattice parameter a}; mixtures: {label: {phase: weight}}
     for regions where phases overlap along the beam; the label "vacuum" plants a low-count region.
     scale multiplies the intensity (thickness or dose). noise is the Gaussian noise SD as a fraction
     of the brightest profile at scale 1; it grows with the square root of the scale, as counting noise
     does, so a brighter scan is relatively less noisy. file_step: the q step written in the files when it
-    should differ from the true one (q[1] - q[0]), as in a wrongly calibrated scan."""
+    should differ from the true one (q[1] - q[0]), as in a wrongly calibrated scan. grain_spread: above 0, every
+    grain (connected region of a phase) shows the phase's rings at its own heights, as grains of different orientation
+    do: each ring times a random factor of mean 1 and this SD. Returns the scan's profiles without the noise."""
     import hyperspy.api as hs
     import matplotlib.pyplot as plt
     rng = rng or np.random.default_rng()
@@ -82,7 +84,14 @@ def write_scan(folder, datetime, labels, phases, q, scale=1.0, noise=0.02, rng=N
     for name, prof in profiles.items():
         data[labels == name] = prof + diffuse
     data[labels == "vacuum"] = VACUUM_LEVEL * diffuse
-    peak = float(data.max())
+    peak = float(data.max())           # before the grains' own ring heights, so that the noise is the same in every scan
+    for name in phases if grain_spread else ():
+        grains, count = connected_regions(labels == name)
+        rings = np.array(ring_positions(phases[name], q[-1] + 0.02))
+        nearest = np.argmin(np.abs(q[:, None] - rings[None, :]), axis=1)      # the ring each channel belongs to
+        height = rng.gamma(1 / grain_spread**2, grain_spread**2, size=(count + 1, len(rings)))
+        data[labels == name] = diffuse + (profiles[name] * height[:, nearest])[grains[labels == name]]
+    clean = scale * data
     data = (scale * data + noise * peak * np.sqrt(scale) * rng.normal(size=data.shape)).clip(min=0)
     level = np.where(labels == "vacuum", VACUUM_LEVEL, 1.0)[..., None]
     for kind, values in (("var", data), ("mean", 2.0 * data + scale * 0.1 * level)):
@@ -93,6 +102,7 @@ def write_scan(folder, datetime, labels, phases, q, scale=1.0, noise=0.02, rng=N
             ax.scale, ax.units = scan_step, "nm"
         sig.save(os.path.join(folder, "%s_azimuthal_%s.hspy" % (datetime, kind)), overwrite=True)
     plt.imsave(os.path.join(folder, "%s_azimuthal_data_centre.png" % datetime), np.zeros((4, 4)))
+    return clean
 
 
 def write_sample(root, subfolder, datetimes, fractions, phases, q, scale=1.0, shape=(32, 32), seed=0, mixtures=None):

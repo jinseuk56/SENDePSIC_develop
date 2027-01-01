@@ -242,7 +242,8 @@ def check_profile_info(tmp):
     s.metadata.set_item("Signal.subfolders", "ctrl,BA")
     s.metadata.set_item("Signal.fit_id", "abc123def456")
     info = read_profile_info(s)
-    assert info == {"num_sub": 2, "num_comp": 2, "sample_names": ["ctrl", "BA"], "fit_id": "abc123def456"}
+    assert info == {"num_sub": 2, "num_comp": 2, "sample_names": ["ctrl", "BA"], "fit_id": "abc123def456",
+                    "averaged_over": None}
     old = hs.signals.Signal1D(np.zeros((4, 10)))
     old.axes_manager[0].name, old.axes_manager[0].units = "2", "2"
     assert read_profile_info(old)["fit_id"] is None and read_profile_info(old)["sample_names"] is None
