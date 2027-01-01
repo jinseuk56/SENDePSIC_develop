@@ -20,6 +20,20 @@ def _best_param_index(diffs_sub):
     return np.argsort(np.where(np.isnan(mean_gaps), -np.inf, mean_gaps))[-1]
 
 
+def steps_by_significant_figures(step, sig_figs):
+    """The file's step rounded to each number of significant figures in sig_figs, in the
+    order given and without repeats: 0.009526 with [2, 3] gives [0.0095, 0.00953]."""
+    steps = []
+    for n in sig_figs:
+        n = int(n)
+        if n < 1:
+            raise ValueError("a number of significant figures must be 1 or more, not %d" % n)
+        value = float(f"{step:.{n}g}")
+        if value not in steps:
+            steps.append(value)
+    return steps
+
+
 class phase_analysis:
 
     def __init__(self):
@@ -47,7 +61,19 @@ class phase_analysis:
             print(f"Default figure save path set to: {path}")
         else:
             print("Default figure save path cleared. Figures will display in notebook.")
-    def phase_matching_initialization(self, str_path, target_structures, profile, num_comp, num_sub=1, crop=None, color_rep=None):
+    def phase_matching_initialization(self, str_path, target_structures, profile, num_comp, num_sub=1, crop=None, color_rep=None,
+                                      crop_q=None, profile_step=None):
+        """crop: [start, end] in profile indices. crop_q: [start, end] in 1/Å instead, turned into
+        indices with profile_step, the step stored in the profile file (1/Å per index)."""
+        self.profile_step = profile_step
+        self.crop_q = crop_q
+        if crop_q is not None:
+            if crop is not None:
+                raise ValueError("Give the crop either in indices (crop) or in 1/Å (crop_q), not both.")
+            if profile_step is None:
+                raise ValueError("crop_q needs profile_step, the step stored in the profile file (1/Å).")
+            crop = [int(round(crop_q[0] / profile_step)), int(round(crop_q[1] / profile_step))]
+            print("crop %s 1/Å -> indices %s at the file's step %.7g 1/Å" % (list(crop_q), crop, profile_step))
         
         self.str_path = str_path
         self.target_structures = target_structures
@@ -201,7 +227,23 @@ class phase_analysis:
                       xrd_step_list, 
                       xrd_broadening_list, 
                       xrd_prominence_list,
-                      num_good_match=1):
+                      num_good_match=1,
+                      profile_step_sig_figs=None):
+        """profile_step_list: the profile steps (1/Å per index) to screen. Or pass
+        profile_step_list=None and profile_step_sig_figs, e.g. [2, 3]: the steps are then the
+        file's step (profile_step) rounded to those numbers of significant figures, the same
+        rule for every sample."""
+
+        if profile_step_sig_figs is not None:
+            if profile_step_list is not None:
+                raise ValueError("Give the profile steps either as profile_step_list or as profile_step_sig_figs, not both.")
+            if getattr(self, 'profile_step', None) is None:
+                raise ValueError("profile_step_sig_figs needs the file's step: pass profile_step to phase_matching_initialization.")
+            profile_step_list = steps_by_significant_figures(self.profile_step, profile_step_sig_figs)
+            print("profile steps from the file's step %.7g 1/Å at %s significant figures: %s"
+                  % (self.profile_step, list(profile_step_sig_figs), profile_step_list))
+        elif profile_step_list is None:
+            raise ValueError("Give profile_step_list or profile_step_sig_figs.")
 
         if len(profile_step_list) != len(xrd_step_list):
             raise ValueError("profile_step_list and xrd_step_list must have the same length (one XRD step per profile step)")
@@ -214,6 +256,8 @@ class phase_analysis:
             "xrd_broadening_list": list(xrd_broadening_list),
             "xrd_prominence_list": list(xrd_prominence_list),
             "num_good_match": num_good_match,
+            "profile_step_sig_figs": None if profile_step_sig_figs is None else list(profile_step_sig_figs),
+            "file_profile_step": getattr(self, 'profile_step', None),
         }
 
         
@@ -310,18 +354,20 @@ class phase_analysis:
         self.match_results = results
 
     def best_match_diff(self):
+        """Diff rule: the parameter set with the largest mean gap between the scores of each
+        component's ranked structures. One set is chosen for the whole comparison, from the
+        gaps of every sample and component together, and applied to every sample."""
 
         self.diffs = []
         self.params = []
         self.matchings = []
+        pooled_gaps = None  # per parameter set: the gaps of every sample and component
 
         for i in range(self.num_sub):
-            print("*"*50)
-            print("Matching Result for Sub Index %d"%(i+1))
-            print("*"*50)
             diffs_sub = []
             params_sub = []
             matchings_sub = []
+            gaps_sub = []
             for r, result in enumerate(self.match_results[i]):
                 # result = [parameters, good_match, df_summary]; good_match holds the
                 # num_good_match best structures of every component, in rank order
@@ -338,44 +384,63 @@ class phase_analysis:
                     diffs_sub.append([np.mean(diff), np.std(diff)])
                 else:
                     diffs_sub.append([np.nan, np.nan])
+                gaps_sub.append(diff)
                 params_sub.append(result[0])
                 matchings_sub.append(result[2].values)
 
-            diffs_sub = np.asarray(diffs_sub)
-            params_sub = np.asarray(params_sub)
-            matchings_sub = np.asarray(matchings_sub)
-            mean_gaps = np.where(np.isnan(diffs_sub[:, 0]), -np.inf, diffs_sub[:, 0])
-            sort_diff_ind = np.argsort(mean_gaps)
-            best_ind = _best_param_index(diffs_sub)
-            if np.all(np.isnan(diffs_sub[:, 0])):
-                print("No parameter set gives a score gap: every component needs at least two structures "
-                      "with finite scores (num_good_match >= 2). The Diff result below is arbitrary.")
+            if pooled_gaps is None:
+                pooled_gaps = [list(g) for g in gaps_sub]
+                first_params = params_sub
+            else:
+                if len(params_sub) != len(first_params) or not np.allclose(np.asarray(params_sub, dtype=float), np.asarray(first_params, dtype=float)):
+                    raise ValueError("The samples were matched with different parameter sets, so one set cannot be chosen for all of them.")
+                for r, g in enumerate(gaps_sub):
+                    pooled_gaps[r].extend(g)
 
-            print("Largest means of differences (up to three)")
-            print(*[diffs_sub[ind] for ind in sort_diff_ind[::-1][:3]])
+            self.diffs.append(np.asarray(diffs_sub))
+            self.params.append(np.asarray(params_sub))
+            self.matchings.append(np.asarray(matchings_sub))
 
-            best_diff, best_params, best_match_result = diffs_sub[best_ind], params_sub[best_ind], matchings_sub[best_ind]
+        self.diff_pooled = np.asarray([[np.mean(g), np.std(g)] if g else [np.nan, np.nan] for g in pooled_gaps])
+        best_ind = _best_param_index(self.diff_pooled)
+        self.diff_best_index = best_ind
+        if np.all(np.isnan(self.diff_pooled[:, 0])):
+            print("No parameter set gives a score gap: every component needs at least two structures "
+                  "with finite scores (num_good_match >= 2). The Diff result below is arbitrary.")
 
-            print("Best result in terms of MMAD")
-            print("Mean of MMAD differences between phases")
+        sort_diff_ind = np.argsort(np.where(np.isnan(self.diff_pooled[:, 0]), -np.inf, self.diff_pooled[:, 0]))
+        print("*"*50)
+        print("One parameter set for all %d samples, from the gaps of every sample and component"%self.num_sub)
+        print("Largest means of differences, all samples together (up to three)")
+        print(*[self.diff_pooled[ind] for ind in sort_diff_ind[::-1][:3]])
+        print("Parameters (profile step size, xrd step size, broadening, xrd peak prominence)")
+        print(self.params[0][best_ind])
+        print("*"*50)
+
+        for i in range(self.num_sub):
+            print("*"*50)
+            print("Matching Result for Sub Index %d"%(i+1))
+            print("*"*50)
+            best_diff, best_match_result = self.diffs[i][best_ind], self.matchings[i][best_ind]
+
+            print("Mean of MMAD differences between phases in this sample, at the chosen set")
             print(best_diff)
-            print("\n")
-            print("Parameters (profile step size, xrd step size, broadening, xrd peak prominence)")
-            print(best_params)
             print("\n")
             print("Full MMAD scores")
             print(best_match_result)
             print("\n")
             print("Best Match")
-            for i in range(0, len(best_match_result), len(self.target_structures)):
-                print(best_match_result[i])
+            for k in range(0, len(best_match_result), len(self.target_structures)):
+                print(best_match_result[k])
 
             print("*"*50)
             print("*"*50)
 
-            self.diffs.append(diffs_sub)
-            self.params.append(params_sub)
-            self.matchings.append(matchings_sub)
+    def _diff_best_index(self, i):
+        """The Diff rule's parameter set: the one shared by all samples."""
+        if getattr(self, 'diff_best_index', None) is not None:
+            return self.diff_best_index
+        return _best_param_index(self.diffs[i])
 
     def best_match_median(self):
             print("*"*50)
@@ -396,7 +461,10 @@ class phase_analysis:
                     continue
 
                 combined_df = pd.concat(all_summaries, ignore_index=True)
-                combined_df['SAD Score'] = pd.to_numeric(combined_df['SAD Score'].replace('inf', np.nan))
+                # "inf" = the structure has no simulated peaks in that run. It counts as that run's
+                # worst score instead of being skipped, so a structure cannot rank on only the
+                # runs where it has peaks (more than half "inf" gives a median of inf).
+                combined_df['SAD Score'] = pd.to_numeric(combined_df['SAD Score'].replace('inf', np.inf))
                 clean_df = combined_df.dropna(subset=['SAD Score'])
 
                 rank_dict = {}
@@ -494,7 +562,7 @@ class phase_analysis:
             # Reconstruct the best match result array from the diff method's stored variables
             diffs_sub = self.diffs[i]
             matchings_sub = self.matchings[i]
-            best_diff_match_result = matchings_sub[_best_param_index(diffs_sub)]
+            best_diff_match_result = matchings_sub[self._diff_best_index(i)]
 
             for lv in range(self.num_comp):
                 lv_name = f"LV{lv+1}"
@@ -636,7 +704,14 @@ class phase_analysis:
                 pct = total_areas[s][i]*100/total_sum if total_sum > 0 else 0.0
                 print(f"{label}\t{mean_text}\t{std_areas[s][i]:.2f}\t{int(total_areas[s][i])}\t{pct:.1f}")
 
-    def closest_neighbor_analysis(self, prox_neighbors=3, plot_result=False, save_path=None):
+    def closest_neighbor_analysis(self, prox_neighbors=3, plot_result=False, save_path=None, max_neighbors=5):
+        """Shares of each component's nearest areas (prox_neighbors per area; up to max_neighbors
+        are listed in neighbor_data). Raw shares depend on how many areas each component has, so
+        each count is also divided by the count expected if areas were placed at random with the
+        same numbers per component in each scan: 1 = random, above 1 = found together more often.
+        Same-component neighbors are reported apart, as the diagonal share."""
+        if prox_neighbors > max_neighbors:
+            raise ValueError("prox_neighbors (%d) cannot exceed max_neighbors (%d)" % (prox_neighbors, max_neighbors))
         base_dir = self._default_figure_save_path if self._default_figure_save_path is not None else (os.getcwd() if self.global_save else None)
         _eff_save = save_path if save_path is not None else (os.path.join(base_dir, 'closest_neighbor_analysis') if base_dir is not None else None)
         self.df_summary['ID'] = range(len(self.df_summary))
@@ -646,6 +721,10 @@ class phase_analysis:
         sub_lv_neighborhoods = defaultdict(lambda: defaultdict(list))
         
         neighbor_data = []
+        all_lvs = sorted(list(set(self.df_summary['LV'])))
+        # counts expected under random placement, accumulated like the observed counts
+        global_expected = defaultdict(lambda: defaultdict(float))
+        sub_expected = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
 
         grouped = self.df_summary.groupby(['Sub Index', 'Data Index'])
 
@@ -658,12 +737,14 @@ class phase_analysis:
 
             coordinates = group[['Centroid X', 'Centroid Y']].values
             distance_matrix = squareform(pdist(coordinates, 'euclidean'))
+            lv_counts = group['LV'].value_counts().to_dict()
+            n_areas = len(group)
             
             for i in range(len(group)):
                 distances = distance_matrix[i]
                 sorted_indices = np.argsort(distances)
                 
-                num_neighbors = min(5, len(group) - 1)
+                num_neighbors = min(max_neighbors, len(group) - 1)
                 closest_indices = sorted_indices[1:1+num_neighbors]
                 
                 source_centroid = group.iloc[i]
@@ -681,6 +762,14 @@ class phase_analysis:
                         'Distance': distance
                     })
                 
+                # --- Counts expected if this scan's areas were placed at random ---
+                k_counted = len(closest_indices[:prox_neighbors])
+                for n_lv in all_lvs:
+                    others = lv_counts.get(n_lv, 0) - (1 if n_lv == source_lv else 0)
+                    expected = k_counted * others / (n_areas - 1)
+                    global_expected[source_lv][n_lv] += expected
+                    sub_expected[sub_index][source_lv][n_lv] += expected
+
                 # --- Data collection for matrices ---
                 for neighbor_index in closest_indices[:prox_neighbors]:
                     neighbor_lv = group.iloc[neighbor_index]['LV']
@@ -692,7 +781,6 @@ class phase_analysis:
                     sub_lv_neighborhoods[sub_index][source_lv].append(neighbor_lv)
 
         # --- Generate DataFrames for summaries ---
-        all_lvs = sorted(list(set(self.df_summary['LV'])))
         
         # Helper function to build matrices
         def create_matrices(neighborhood_dict):
@@ -707,16 +795,28 @@ class phase_analysis:
                         p_df.loc[s_lv, n_lv] = (count / total_neighbors * 100)
             return h_df, p_df
 
+        def create_enrichment(h_df, expected_dict):
+            e_df = pd.DataFrame(np.nan, index=all_lvs, columns=all_lvs)
+            for s_lv in all_lvs:
+                for n_lv in all_lvs:
+                    expected = expected_dict.get(s_lv, {}).get(n_lv, 0.0)
+                    if expected > 0:
+                        e_df.loc[s_lv, n_lv] = h_df.loc[s_lv, n_lv] / expected
+            return e_df
+
         # Build Global Matrices
         global_hist_df, global_prox_df = create_matrices(global_lv_neighborhoods)
+        global_enrichment_df = create_enrichment(global_hist_df, global_expected)
         
         # Build Sub Index Matrices
         sub_index_histograms = {}
         sub_index_proximities = {}
+        sub_index_enrichments = {}
         for sub_idx, neighborhoods in sub_lv_neighborhoods.items():
             h_df, p_df = create_matrices(neighborhoods)
             sub_index_histograms[sub_idx] = h_df
             sub_index_proximities[sub_idx] = p_df
+            sub_index_enrichments[sub_idx] = create_enrichment(h_df, sub_expected[sub_idx])
 
         # --- Generate and display plots ---
         if plot_result or _eff_save is not None:
@@ -736,6 +836,9 @@ class phase_analysis:
 
             self._plot_heatmap(global_hist_df, "Count", 'Closest Neighbor LV', 'Source LV', 'seismic', title="Global Neighborhood: Count", save_path=f"{base}_global_count{ext}" if _eff_save else None)
             self._plot_heatmap(global_prox_df, "Percentage (%)", 'Neighbor LV', 'Source LV', 'seismic', title="Global Neighborhood: Percentage", is_percentage=True, save_path=f"{base}_global_percentage{ext}" if _eff_save else None)
+            print("--- Observed / random (1 = random placement) ---")
+            print(global_enrichment_df.round(2).to_string())
+            self._plot_heatmap(global_enrichment_df, "Observed / random", 'Neighbor LV', 'Source LV', 'seismic', title="Global Neighborhood: Observed / Random", is_percentage=True, save_path=f"{base}_global_enrichment{ext}" if _eff_save else None)
 
             if len(sub_index_histograms) > 1:
                 for sub_idx in sub_index_histograms:
@@ -761,6 +864,9 @@ class phase_analysis:
         self.global_prox_df = global_prox_df
         self.sub_index_histograms = sub_index_histograms
         self.sub_index_proximities = sub_index_proximities
+        self.global_enrichment_df = global_enrichment_df
+        self.sub_index_enrichments = sub_index_enrichments
+        self.neighbor_settings = {"prox_neighbors": prox_neighbors, "max_neighbors": max_neighbors}
 
         return global_hist_df, global_prox_df, sub_index_histograms, sub_index_proximities
 
@@ -809,6 +915,8 @@ class phase_analysis:
         report.append(f"- **Target Structures (CIF Library)**: {self.target_structures}")
         report.append(f"- **Profile Shape**: {self.profile.shape}")
         report.append(f"- **Crop Window**: `{self.crop}` (indices: `{self.crop[0]}~{self.crop[1]}`)")
+        if getattr(self, 'crop_q', None) is not None:
+            report.append(f"  - given as `{list(self.crop_q)}` 1/Å at the file's step `{self.profile_step:.7g}` 1/Å")
         report.append(f"- **Number of Loading Vectors**: {self.num_comp}")
         report.append(f"- **Number of Sub-indices (Samples)**: {self.num_sub}")
         if hasattr(self, 'matching_settings'):
@@ -833,7 +941,7 @@ class phase_analysis:
                     sub_name = f"SI{i+1}"
                     diffs_sub = self.diffs[i]
                     matchings_sub = self.matchings[i]
-                    best_diff_match_result = matchings_sub[_best_param_index(diffs_sub)] 
+                    best_diff_match_result = matchings_sub[self._diff_best_index(i)] 
                     
                     for lv in range(self.num_comp):
                         lv_name = f"LV{lv+1}"
@@ -868,7 +976,7 @@ class phase_analysis:
                 for i in range(self.num_sub):
                     diffs_sub = self.diffs[i]
                     matchings_sub = self.matchings[i]
-                    best_diff_match_result = matchings_sub[_best_param_index(diffs_sub)]
+                    best_diff_match_result = matchings_sub[self._diff_best_index(i)]
                     for row in best_diff_match_result:
                         diff_rows.append([str(row[0]), str(row[1]), str(row[2]), str(row[3]), str(row[4])])
                 
@@ -884,12 +992,28 @@ class phase_analysis:
                 report.append("### 3.1.1 Parameter Set Selection (Mean Differences)")
                 report.append("Below are the evaluated parameter sets and their corresponding mean and standard deviation of differences in MMAD scores (used to determine the best parameter set for the Diff matching criterion):")
                 sel_headers = ["Run Index", "Profile Step", "XRD Step", "Broadening", "XRD Prominence", "Mean Diff", "Std Diff", "Selected?"]
+                if getattr(self, 'diff_pooled', None) is not None:
+                    report.append("One set is chosen for all samples, from the gaps of every sample and component together:")
+                    report.append("#### All samples together:")
+                    params_all = self.params[0]
+                    table_lines = []
+                    table_lines.append("| " + " | ".join(sel_headers) + " |")
+                    table_lines.append("| " + " | ".join(["---"] * len(sel_headers)) + " |")
+                    for r_idx in range(len(self.diff_pooled)):
+                        p = params_all[r_idx]
+                        mean_d, std_d = self.diff_pooled[r_idx]
+                        table_lines.append("| " + " | ".join([
+                            str(r_idx + 1), f"{p[0]:.6f}", f"{p[1]:.6f}", f"{p[2]:.6f}", f"{p[3]:.6f}",
+                            f"{mean_d:.6f}", f"{std_d:.6f}",
+                            "Yes" if r_idx == self.diff_best_index else "No"]) + " |")
+                    report.append("\n".join(table_lines))
+                    report.append("")
                 for i in range(self.num_sub):
                     report.append(f"#### Sub Index SI{i+1}:")
                     sel_rows = []
                     diffs_sub = self.diffs[i]
                     params_sub = self.params[i]
-                    best_idx = _best_param_index(diffs_sub)
+                    best_idx = self._diff_best_index(i)
                     
                     for r_idx in range(len(diffs_sub)):
                         p = params_sub[r_idx]
@@ -1037,6 +1161,10 @@ class phase_analysis:
 
         if hasattr(self, 'global_prox_df') and self.global_prox_df is not None:
             report.append("## 5. Closest Neighbor Analysis")
+            if getattr(self, 'neighbor_settings', None):
+                report.append(f"- **Neighbors counted per area**: {self.neighbor_settings['prox_neighbors']} (up to {self.neighbor_settings['max_neighbors']} listed per area)")
+                report.append("- Raw shares depend on how many areas each component has. Section 5.4 divides each count by the count expected if the areas of each scan were placed at random: 1 = random, above 1 = found together more often. Same-component neighbors are the diagonal.")
+                report.append("")
             report.append("### 5.1 Global Nearest Neighbor Proximity Matrix (%)")
             
             headers = ["Source LV / Neighbor LV"] + [f"LV{col}" for col in self.global_prox_df.columns]
@@ -1081,6 +1209,24 @@ class phase_analysis:
                         table_lines.append("| " + " | ".join(row) + " |")
                     report.append("\n".join(table_lines))
                     report.append("")
+
+        if getattr(self, 'global_enrichment_df', None) is not None:
+            def enrichment_table(df):
+                headers = ["Source LV / Neighbor LV"] + [f"LV{col}" for col in df.columns]
+                lines = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
+                for idx, row in df.iterrows():
+                    lines.append("| " + " | ".join([f"LV{idx}"] + ["-" if not np.isfinite(val) else f"{val:.2f}" for val in row]) + " |")
+                return "\n".join(lines)
+            report.append("### 5.4 Neighbors Normalized by Area Counts (observed / random; 1 = random)")
+            report.append(enrichment_table(self.global_enrichment_df))
+            report.append("")
+            report.append("Same-component share of each component's neighbors (%): " + ", ".join(
+                [f"LV{lv} {self.global_prox_df.loc[lv, lv]:.1f}" for lv in self.global_prox_df.index]))
+            report.append("")
+            for sub_idx, e_df in getattr(self, 'sub_index_enrichments', {}).items():
+                report.append(f"#### Sub Index [{sub_idx}] observed / random")
+                report.append(enrichment_table(e_df))
+                report.append("")
 
         return "\n".join(report)
 

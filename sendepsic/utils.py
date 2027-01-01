@@ -8,6 +8,18 @@ import py4DSTEM
 from shapely.geometry import Point, LineString, Polygon
 import shapely
 
+def rebin_scan_to_256(signal):
+    """Bring a scan wider than 256 pixels down to 256 pixels by summing square blocks of
+    scan pixels (512 -> 256 sums 2 x 2 blocks). A scan 256 pixels wide or narrower is
+    returned unchanged, so applying this twice changes nothing. Signal axes are not touched."""
+    width = signal.data.shape[1]
+    if width <= 256:
+        return signal
+    if width % 256:
+        raise ValueError("rebin_256 needs a scan width that is a multiple of 256; this scan is %d pixels wide" % width)
+    factor = width // 256
+    return signal.rebin(scale=(factor, factor) + (1,) * (signal.data.ndim - 2))
+
 def data_load_3d(adr, crop=None, rescale=True, DM_file=True, rebin_256=False, verbose=True):
     """
     load a spectrum image
@@ -19,8 +31,8 @@ def data_load_3d(adr, crop=None, rescale=True, DM_file=True, rebin_256=False, ve
             if crop:
                 temp = hs.load(ad)
                 temp = temp.isig[crop[0]:crop[1]]
-                if rebin_256 and temp.data.shape[1] > 250:
-                    temp = temp.rebin(scale=(2,2,1))
+                if rebin_256:
+                    temp = rebin_scan_to_256(temp)
                 temp = temp.data
                 if rescale:
                     temp = temp/np.max(temp)
@@ -53,8 +65,8 @@ def data_load_4d(adr, rescale=False, rebin_256=False, verbose=True):
     shape = []   
     for i, ad in enumerate(adr):
         tmp = hs.load(ad)
-        if rebin_256 and tmp.data.shape[1] > 250:
-            tmp = tmp.rebin(scale=(2,2,1,1))
+        if rebin_256:
+            tmp = rebin_scan_to_256(tmp)
         tmp = tmp.data
         if rescale:
             tmp = tmp / np.max(tmp)
