@@ -100,6 +100,13 @@ def check_scorecard(tmp):
     assert status[("The synthesis refuses inputs from different fits", "percentile", "rescaled 0-1")] == "holds"
     assert status[("One reflection family is flagged", "-", "-")] == "holds"
     assert status[("The instrument's ring width is read from the Au scan", "-", "-")] == "holds"
+    # films whose CIF is not exact: no wrong label, a cell beyond the q-factor limit named; how often the right label is
+    # found is scored, whatever it gives
+    percentile = ("percentile", "rescaled 0-1")
+    for name in ("A film whose CIF is not exact gets no wrong label", "A CIF beyond the q-factor limit is named",
+                 "Without the right CIF no other structure gets its label"):
+        assert status[(name,) + percentile] == "holds", name
+    assert ("A cubic film gets its label, also from a CIF a few percent off",) + percentile in status
     assert set(status.values()) <= {"holds", "known failure", "skipped"}, status
     for name in ("guarantee_scorecard.csv", "guarantee_scorecard.md", "share_threshold_scan.csv"):
         assert os.path.exists(os.path.join(tmp, "card", name))

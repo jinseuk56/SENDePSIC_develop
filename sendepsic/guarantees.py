@@ -23,7 +23,9 @@ orientations) and that the synthesis refuses an NMF run and phase labels from di
 all components of a sample together (label_together) are scored on the same planted scans, on planted components
 that show only two or three rings each, and on random rings. The grain-size guarantee compares a phase's averaged
 profile in films with large, small and rare small grains with the planted one, averaged over the mask pixels and over
-the areas.
+the areas. The CIF-error guarantees read films made of grains of cubic FAPbI3 that differs from its CIF (cell size, cell
+shape, atoms moved; counted electrons, rings as wide as the ctrl films') with the unchanged CIFs: no label may be wrong,
+a cell beyond the q-factor limit must be named, and how often the right label is found is scored.
 """
 import warnings
 import contextlib
@@ -105,10 +107,10 @@ def write_planted_data(root, scale_y=1.0):
     return maps
 
 
-def _analyse(root, subfolders, out, seed, num_comp=3, percentile=90, rescale=True):
+def _analyse(root, subfolders, out, seed, num_comp=3, percentile=90, rescale=True, length=LENGTH, q_range=Q_RANGE):
     from .radial_profile import radial_profile_analysis
-    run = _quiet(radial_profile_analysis, root, subfolders, LENGTH, 10, None, [], [], verbose=False, output_dir=out)
-    _quiet(run.basic_setup, [], Q_RANGE[0], Q_RANGE[1], visual=False)
+    run = _quiet(radial_profile_analysis, root, subfolders, length, 10, None, [], [], verbose=False, output_dir=out)
+    _quiet(run.basic_setup, [], q_range[0], q_range[1], visual=False)
     _quiet(run.NMF_decompose, num_comp, verbose=False, seed=seed, rescale_0to1=rescale)
     _quiet(run.NMF_comparison, percentile_threshold=percentile, visual_individual=False)
     _quiet(run.per_scan_table, n_boot=200)
@@ -360,6 +362,71 @@ def grain_size_profiles(out_dir, seed=0):
             rows.append(dict(film=film, average_over=over, left_out=out / run.component_num_pixel[key],
                              false_left_out=false / max(out, 1), error=error, label=labels[(film, "LV%d" % (lv + 1))]))
     return pd.DataFrame(rows)
+
+
+# films of cubic FAPbI3 that differs from its CIF, read with the unchanged CIFs (synthetic.altered's changes)
+CIF_FILMS = {"as the CIF": {}, "3% off": {"q_factor": 1.03}, "4.7% off": {"q_factor": 1.047}, "5.3% off": {"q_factor": 1.053},
+             "6% off": {"q_factor": 1.06}, "shape 1% off": {"shape": 1.01}, "atoms moved": {"moved": 0.05}}
+CIF_CANDIDATES = {"cubic_FAPbI3": synthetic.CUBIC_FAPBI3, "PbI2_2H": synthetic.PBI2_2H, "PbI2_3R": synthetic.PBI2_3R}
+CIF_STEP, CIF_LENGTH, CIF_RANGE = 0.0095, 72, (0.133, 0.60)      # q step, channels and q range close to the ctrl films'
+CIF_AU_RING_WIDTH = 0.05                                         # the ring width of their Au scan (1/Å)
+WRONG_LABEL_SHARE = 0.2        # a label is wrong when a smaller share of the component's mask pixels holds the phase
+
+
+def cif_error_film(out_dir, film, seed=0, missing=(), cif_paths=None, num_comp=6, shape=(64, 64), fractions=None, grain_size=5.0,
+                   **label_settings):
+    """One film of CIF_FILMS from the scans to the labels: three scans of grains (synthetic.write_grain_scan; by default 60%
+    cubic FAPbI3 with the film's change, 15% PbI2 2H, the rest without a crystal), one fit, the averages over the mask pixels
+    and the labels read together with the unchanged CIFs. missing: candidates left out of the library. cif_paths: CIF files
+    to read instead ({name: path}; their names must be the planted ones for label_share). Returns (label table, phase_analysis
+    object). The table also has planted, the phase that holds most of the component's mask pixels, planted_share, and
+    label_share, the share of the mask pixels that hold the labeled phase: a label with next to none is wrong."""
+    fractions = fractions or {"cubic_FAPbI3": 0.60, "PbI2_2H": 0.15}
+    q, rng = np.arange(CIF_LENGTH) * CIF_STEP, np.random.default_rng(seed)
+    folder = os.path.join(out_dir, "cif_film_%s_%d%s" % (film.replace(" ", "_").replace("%", "pct"), seed, "_missing" if missing else ""))
+    root, truth = os.path.join(folder, "data"), []
+    planted = {n: synthetic.altered(CIF_CANDIDATES[n], seed=seed, **(CIF_FILMS[film] if n == "cubic_FAPbI3" else {})) for n in fractions}
+    phases = {n: synthetic.reflections(s, q[-1] + 0.02) for n, s in planted.items()}
+    for d in range(3):
+        dt = "20260301_00000%d" % (d + 1)
+        labels, grains = synthetic.grain_map(shape, fractions, grain_size, rng)
+        synthetic.write_grain_scan(os.path.join(root, "film", dt), dt, labels, grains, phases, q, rng=rng)
+        truth.append(labels)
+    if cif_paths is None:
+        os.makedirs(os.path.join(folder, "cif"), exist_ok=True)
+        cif_paths = {n: synthetic.write_cif(os.path.join(folder, "cif", n + ".cif"), s) for n, s in CIF_CANDIDATES.items()}
+    run = _analyse(root, ["film"], os.path.join(folder, "runs"), seed=1, num_comp=num_comp, length=CIF_LENGTH, q_range=CIF_RANGE)
+    _quiet(run.single_phase_investigation, visual=False, virtual_4D=False)
+    keys = ["sub_index_1_LV%d" % (lv + 1) for lv in range(num_comp)]
+    profiles = np.array([run.mean_rvp[k] / max(run.num_pixel[k], 1) for k in keys])
+    table, pa = cif_film_labels(profiles, {n: p for n, p in cif_paths.items() if n not in missing}, film,
+                                os.path.join(folder, "phase"), averaged_over=run.average_over, **label_settings)
+    held = []
+    for lv in range(num_comp):
+        mask = [np.asarray(run.thresh_coeff_split[lv][0][j]) > 0 for j in range(3)]
+        found, count = np.unique(np.concatenate([truth[j][mask[j]] for j in range(3)]).astype(str), return_counts=True)
+        held.append(dict(zip(found, count / max(count.sum(), 1))) or {"none": 0.0})
+    return add_planted(table, held), pa
+
+
+def cif_film_labels(profiles, cif_paths, film, out_dir, averaged_over=None, **label_settings):
+    """The labels read together of one film's averaged profiles with the CIFs cif_paths ({name: path}):
+    (label table, phase_analysis object)."""
+    from .phase import phase_analysis
+    pa = _quiet(phase_analysis, output_dir=out_dir)
+    _quiet(pa.phase_matching_initialization, str_path=list(cif_paths.values()), target_structures=list(cif_paths), profile=profiles,
+           num_comp=len(profiles), num_sub=1, crop_q=list(CIF_RANGE), profile_step=CIF_STEP, sample_names=[film], averaged_over=averaged_over)
+    return _quiet(pa.label_together, **dict({"ring_width": CIF_AU_RING_WIDTH}, **label_settings)), pa
+
+
+def add_planted(table, held):
+    """The label table with planted, planted_share and label_share (cif_error_film); held: one {phase: share of the mask
+    pixels} per component."""
+    table["held"] = held
+    table["planted"] = [max(h, key=h.get) for h in held]
+    table["planted_share"] = [max(h.values()) for h in held]
+    table["label_share"] = [h.get(r["label"], 0.0) if r["status"] == "labeled" else np.nan for h, (_, r) in zip(held, table.iterrows())]
+    return table
 
 
 def _family_labels(out_dir, cif_dir):
@@ -843,6 +910,40 @@ def run_guarantees(out_dir):
             "-" if over == "mask" else "nothing: the averages use the mask pixels now; areas serve the patterns saved per grain",
             "A in large grains (10% of the film), small grains (10%) and rare small grains (3%), B 30%, three 64 x 64 scans "
             "a film, every grain with its own ring heights; areas with eps 4 and min_sample 20; limit " + "%g%%" % (100 * TOLERANCES["grain_size"]))
+
+    # a CIF that is not exact: films of altered cubic FAPbI3 read with the unchanged CIFs
+    near = ["as the CIF", "3% off", "4.7% off", "shape 1% off", "atoms moved"]
+    films = {f: cif_error_film(os.path.join(out_dir, "cif_films"), f) for f in near + ["6% off"]}
+    named = {f: t[t["status"] == "labeled"] for f, (t, _) in films.items()}
+    wrong = {f: int((n["label_share"] < WRONG_LABEL_SHARE).sum()) for f, n in named.items()}
+    what = ("one film each (three 64 x 64 scans of grains with counted electrons; 60% cubic FAPbI3, 15% PbI2 2H): the cell as the "
+            "CIF, 3% and 4.7% off in q, its shape 1% off, atoms moved by 5% of the cell; candidates cubic FAPbI3, PbI2 2H and 3R")
+    add("A film whose CIF is not exact gets no wrong label", "percentile", True, _status(not sum(wrong[f] for f in near)),
+        "; ".join("%s: %d labels, %d wrong" % (f, len(named[f]), wrong[f]) for f in near), "-",
+        what + "; a label is wrong when under %g%% of the component's pixels hold the phase" % (100 * WRONG_LABEL_SHARE))
+    cubic = {f: t[(t["planted"] == "cubic_FAPbI3") & (t["planted_share"] >= 0.8)] for f, (t, _) in films.items()}
+    found = {f: float((cubic[f]["label"] == "cubic_FAPbI3").mean()) for f in near}
+    add("A cubic film gets its label, also from a CIF a few percent off", "percentile", True, _status(min(found.values()) >= 0.8),
+        "; ".join("%s: %d of %d" % (f, round(found[f] * len(cubic[f])), len(cubic[f])) for f in near) + " cubic components labeled",
+        "an allowance for a peak's position that follows its width", what + "; components with at least 80% cubic pixels; the peaks "
+        "of broad rings lie farther from their reflections than the rule allows (0.5% of q and the noise's error)")
+    note = [n for n in films["6% off"][1].together_limit_notes if "cubic_FAPbI3" in n]
+    beyond = films["6% off"][1].together_tests["beyond_q_factor"].dropna().tolist()
+    ok = bool(note) and not len(named["6% off"]) and all(abs(b - 1.06) <= 0.005 for b in beyond)
+    add("A CIF beyond the q-factor limit is named", "percentile", True, _status(ok), "; ".join(note) or "not named", "-",
+        "the cell 6% off in q, the limit 5%: no label is possible, and the note says why")
+    without = {}
+    for f in near:
+        t, pa = films[f]
+        paths = {os.path.splitext(os.path.basename(p))[0]: p for p in pa.cif_files}
+        m, _ = cif_film_labels(np.array(pa.profile), {n: p for n, p in paths.items() if n != "cubic_FAPbI3"}, f,
+                               os.path.join(out_dir, "cif_films", "without_cubic"))
+        m = add_planted(m, list(t["held"]))
+        without[f] = int(((m["status"] == "labeled") & (m["label_share"] < WRONG_LABEL_SHARE)).sum())
+    add("Without the right CIF no other structure gets its label", "percentile", True, _status(sum(v > 0 for v in without.values()) <= 1),
+        "; ".join("%s: %d wrong labels" % kv for kv in without.items()), "-",
+        "the same films read without the CIF of cubic FAPbI3; the chance limit lets about one film in twenty through (3 of 56 in a "
+        "longer trial), so one of the five may show it")
 
     # the synthesis: each component's orientations come from its own areas
     cells = _synthesis_orientations(cif_dir)

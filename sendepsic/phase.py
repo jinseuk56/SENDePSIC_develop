@@ -16,6 +16,7 @@ from .runrecord import new_run_dir, RunRecord, recorded
 from .labels import (fit_peaks, first_place, own_reflections, is_lookalike, seen, label_text, cif_library_id,
                      significant_peaks, measured_broadening, fit_q_factor, family_text, scaled_pair, scale_to_peaks,
                      component_peaks, read_together, on_rings, leading_phase, lead_text, no_structure_text, LEAD_GUIDE,
+                     beyond_limit, limit_text, borderline_text, holds_peaks, FACTOR_STEP,
                      NO_PHASE, NO_PEAK, NOT_EXPLAINED, SIGNIFICANT, RANDOM_DRAWS)
 from .reference import read_au_references, match_reference, au_ring_width
 
@@ -893,7 +894,8 @@ class phase_analysis:
 
     def label_together(self, num_peaks=3, prominence=None, significance=SIGNIFICANT, max_peaks=12, scale_bound=0.05,
                        calibration_uncertainty=0.005, chance_limit=0.05, min_rings=3, min_intensity=0.02,
-                       ring_width=None, au_reference=None, width_factor=2.0, draws=RANDOM_DRAWS, seed=0, save=True):
+                       ring_width=None, au_reference=None, width_factor=2.0, draws=RANDOM_DRAWS, seed=0, save=True,
+                       borderline_factor=2.0):
         """Labels that read all components of a sample together (see sendepsic.labels.read_together for the rule).
         The Diff, Frequency and Median rules and label_with_margins are not changed.
 
@@ -919,6 +921,12 @@ class phase_analysis:
           leads for it, whatever its label: leading_phase, runner_up, lead (its ring evidence over the runner-up's;
           for the labeled and the undecided between candidates) and leading_chance (how often random rings do as
           well as it). The label is not changed: an undecided component stays undecided whatever its lead.
+        borderline_factor: a label is borderline when it changes with the chance limit divided or multiplied by this
+          factor (2: with 5%, at 2.5% or 10%). The column borderline says what it would be there; empty = the same label
+          at all three. Such a label can change between two measurements of the same film. None or 1 leaves it out.
+        At the q-factor limit (sendepsic.labels.beyond_limit): the column limit_note names a structure whose rings fit
+          only at or beyond 1 +- scale_bound (looked for up to twice as far), for the components concerned. The table of
+          tests says it for every structure (at_limit, beyond_*). Neither column changes a label.
         A structure declared absent in a sample (phase_matching_initialization) is not tested there, so it is neither its
         label nor its leading phase; label_if_allowed says what the label would be without the declaration.
         Saved as labels_together.csv, with every structure's test in labels_together_tests.csv; returns the table."""
@@ -944,20 +952,21 @@ class phase_analysis:
             width_source = "not given: the no-crystalline-phase test is not applied"
         q_lo, q_hi = self.crop[0] * step, (self.crop[1] - 1) * step
         cifs = {os.path.basename(adr).split('.')[0]: adr for adr in self.cif_files}
-        reflections = {}
+        reflections, wide_reflections = {}, {}    # the CIFs' rings within the q-factor limit, and within twice the limit
         with contextlib.redirect_stdout(io.StringIO()):
             for name in self.target_structures:
                 if name not in cifs:
                     continue
-                q, inten = cif_rings(cifs[name], q_lo / (1 + scale_bound), q_hi / (1 - scale_bound))
-                inside = (q >= q_lo) & (q <= q_hi)
-                if inside.any():
-                    reflections[name] = q[inten >= min_intensity * inten[inside].max()]
+                for bound, out in ((scale_bound, reflections), (2 * scale_bound, wide_reflections)):
+                    q, inten = cif_rings(cifs[name], q_lo / (1 + bound), q_hi / (1 - bound))
+                    inside = (q >= q_lo) & (q <= q_hi)
+                    if inside.any():
+                        out[name] = q[inten >= min_intensity * inten[inside].max()]
         if not reflections:
             raise ValueError("None of the candidate structures has a ring in the crop.")
 
         without = self._labels_if_allowed("label_together", call)
-        rows, tests, in_library = [], [], reflections
+        rows, tests, notes, in_library = [], [], [], reflections
         for i in range(self.num_sub):
             reflections = {n: r for n, r in in_library.items() if n in self._allowed(i)}
             if not reflections:
@@ -991,9 +1000,15 @@ class phase_analysis:
                         sharp = fp["width"] < width_factor * ring_width
                         fp = {k: v[sharp] for k, v in fp.items()}
                     comps[comp] = fp
-            found, rounds, accepted = read_together(
-                comps, reflections, (q_lo + step, q_hi - step), step, scale_bound, calibration_uncertainty,
-                chance_limit, min_rings, draws, seed)
+            known = {}
+            read = lambda limit: read_together(comps, reflections, (q_lo + step, q_hi - step), step, scale_bound,
+                                               calibration_uncertainty, limit, min_rings, draws, seed, known)
+            found, rounds, accepted = read(chance_limit)
+            other_limits = {} if borderline_factor in (None, 1) else {
+                limit: read(limit)[0] for limit in (chance_limit / borderline_factor, min(chance_limit * borderline_factor, 1.0))}
+            beyond = beyond_limit(rounds, wide_reflections, (q_lo + step, q_hi - step), step, scale_bound,
+                                  calibration_uncertainty, chance_limit, min_rings, draws, seed)
+            notes += ["%s: %s" % (sample_name, limit_text(name, b, scale_bound)) for name, b in beyond.items()]
             for n, info in enumerate(rounds):
                 for name, t in sorted(info["tests"].items(), key=lambda kv: (kv[1]["chance_all"], kv[1]["chance"])):
                     tests.append({"sample": sample, "sample_name": sample_name, "fit_id": self.fit_id, "round": n + 1,
@@ -1002,11 +1017,20 @@ class phase_analysis:
                                   "chance_all": t["chance_all"],
                                   "explained_q": ", ".join("%.4f" % v for v in np.sort(info["rings"][t["on"]])),
                                   "accepted": name == info["accepted"], "also_fits": name in info.get("rivals", []),
-                                  "ratio": t.get("ratio", np.nan)})
+                                  "ratio": t.get("ratio", np.nan),
+                                  "at_limit": scale_bound > 0 and abs(t["factor"] - 1) > scale_bound - FACTOR_STEP / 2})
+                    b = beyond.get(name)
+                    if b is not None and (name == info["accepted"] if b["accepted"] else n == len(rounds) - 1):
+                        tests[-1].update(beyond_q_factor=b["factor"], beyond_explained=b["explained"], beyond_chance=b["chance"])
             for row in mine:
                 if row["component"] not in comps:
                     continue
                 r, fp = found[row["component"]], comps[row["component"]]
+                row["borderline"] = borderline_text(r, {limit: o[row["component"]] for limit, o in other_limits.items()})
+                row["limit_note"] = "; ".join(
+                    limit_text(name, b, scale_bound) for name, b in beyond.items()
+                    if (name == r["structure"] if b["accepted"] else r["structure"] is None and b["beats_chance"] and
+                        holds_peaks(fp, wide_reflections[name], b["factor"], calibration_uncertainty)))
                 if r["structure"] is None:
                     closest = []
                     for name, f in accepted:
@@ -1047,18 +1071,29 @@ class phase_analysis:
             rows += mine
         columns = ["sample", "sample_name", "component", "fit_id", "cif_library", "frequency_label", "status", "label",
                    "candidates", "leading_phase", "runner_up", "lead", "leading_chance", "reason", "q_factor", "peaks", "clear_peaks", "peaks_on_rings", "own_chance",
-                   "rings_explained", "sample_rings", "chance", "round", "peaks_q", "peaks_error", "peaks_significance"]
+                   "rings_explained", "sample_rings", "chance", "round", "peaks_q", "peaks_error", "peaks_significance",
+                   "borderline", "limit_note"]
         table = self._add_if_allowed(pd.DataFrame(rows, columns=columns), without)
         self.together_labels = table
         self.together_tests = pd.DataFrame(tests, columns=[
             "sample", "sample_name", "fit_id", "round", "structure", "cif_rings", "rings", "explained", "q_factor", "chance",
-            "chance_all", "explained_q", "accepted", "also_fits", "ratio"])
+            "chance_all", "explained_q", "accepted", "also_fits", "ratio", "at_limit", "beyond_q_factor", "beyond_explained",
+            "beyond_chance"])
+        self.together_limit_notes = notes
         self.together_settings = {"num_peaks": num_peaks, "prominence": prominence, "significance": significance,
                                   "max_peaks": max_peaks, "scale_bound": scale_bound,
                                   "calibration_uncertainty": calibration_uncertainty, "chance_limit": chance_limit,
                                   "min_rings": min_rings, "min_intensity": min_intensity,
                                   "ring_width": ring_width, "ring_width_source": width_source, "width_factor": width_factor,
-                                  "draws": draws, "seed": seed, "cif_library": self.cif_library_id}
+                                  "draws": draws, "seed": seed, "cif_library": self.cif_library_id,
+                                  "borderline_factor": borderline_factor}
+        if save:
+            for note in notes:
+                print("At the q-factor limit, " + note)
+            hanging = table[table["borderline"].fillna("").astype(str) != ""]
+            if len(hanging):
+                print("Borderline labels (another label with the chance limit divided or multiplied by %g): %s" % (
+                    borderline_factor, ", ".join("%s %s" % (r["sample_name"], r["component"]) for _, r in hanging.iterrows())))
         if save and getattr(self, "run_dir", None):
             table.to_csv(self.run_path("labels_together.csv"), index=False)
             self.together_tests.to_csv(self.run_path("labels_together_tests.csv"), index=False)
@@ -1985,8 +2020,18 @@ class phase_analysis:
                               "changed. A lead is a hint, not a label" % (1 / st["chance_limit"])
                               + (": " + LEAD_GUIDE if LEAD_GUIDE else ".") + " No leader can be right when the right CIF "
                               "is not among the candidates.")
+            has = lambda column: column in t.columns and (t[column].fillna("").astype(str) != "").any()
+            if has("borderline"):
+                f = st.get("borderline_factor") or 1
+                report.append("Borderline: a label that changes when the chance limit is %g%% or %g%% instead of %g%%. It hangs on the "
+                              "choice of the limit and can change between two measurements of the same film." % (
+                                  100 * st["chance_limit"] / f, 100 * min(st["chance_limit"] * f, 1), 100 * st["chance_limit"]))
+            if getattr(self, "together_limit_notes", None):
+                report.append("At the q-factor limit (a CIF farther off the data than the limit cannot give a label; the limit is the "
+                              "setting scale_bound):")
+                report += ["- " + note for note in self.together_limit_notes]
             headers = ["Sample", "Component", "Label", "Leading Phase", "Frequency Label (Today)", "q Factor", "Own Peaks on Rings",
-                       "Sample Rings Explained", "Chance", "Why"]
+                       "Sample Rings Explained", "Chance", "Why"] + (["Borderline"] if has("borderline") else [])
             declared = "label_if_allowed" in t.columns
             headers += ["Label Without the Declaration"] if declared else []
             lines_ = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
@@ -1999,6 +2044,7 @@ class phase_analysis:
                     "%d of %d" % (r["peaks_on_rings"], r["peaks"]) if fitted else "-",
                     "%d of %d" % (r["rings_explained"], r["sample_rings"]) if fitted else "-",
                     "%.1f%%" % (100 * r["chance"]) if fitted else "-", cell(r["reason"])]
+                    + ([cell(r["borderline"])] if has("borderline") else [])
                     + ([cell(r["label_if_allowed"])] if declared else [])) + " |")
             report.append("\n".join(lines_))
             report.append("")
