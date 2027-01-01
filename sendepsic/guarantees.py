@@ -7,17 +7,22 @@ known failure with its size, not hidden; once the decisions it waits for are mad
 are the acceptance tests of the new code. The fraction guarantees run under each mask rule
 (sendepsic.masks) and with the NMF input rescaled 0-1 or not, so the rules can be compared; every rule
 uses the same weak-pattern check. The check's two measures are scored on the planted vacuum, and the
-calibration guarantee runs on a sample with one scan 2% off its Au cross-grating reference.
+calibration guarantee runs on a sample with one scan 2% off its Au cross-grating reference. The joint-fit
+guarantees check that every output names its fit, that runs from different fits are not combined, that a
+planted difference between samples is found (and none where none is planted; x2 repeats x's fractions with
+fresh layouts and noise), and how far adding a sample to the fit moves the others' fractions.
 """
 import warnings
 import contextlib
 import io
+import json
 import os
 
 import numpy as np
 import pandas as pd
 
 from . import synthetic
+from .compare import t_interval, sample_contrasts, combine_runs
 
 STEP = 0.01                    # q step (1/Å per channel) of the planted scans
 LENGTH = 80                    # channels: 0 to 0.79 1/Å
@@ -26,7 +31,8 @@ MIXTURES = {"A+B": {"A": 0.6, "B": 0.4}, "B+A": {"B": 0.6, "A": 0.4}}   # phases
 Q_RANGE = (0.1, 0.75)          # the range the NMF and the matching use
 DATETIMES = {"x": ["20260101_000001", "20260101_000002", "20260101_000003"],
              "y": ["20260101_000004", "20260101_000005", "20260101_000006"],
-             "c": ["20260101_000007", "20260101_000008", "20260101_000009"]}
+             "c": ["20260101_000007", "20260101_000008", "20260101_000009"],
+             "x2": ["20260101_000010", "20260101_000011", "20260101_000012"]}
 
 
 def _scans(main, mean, rest):
@@ -37,6 +43,7 @@ def _scans(main, mean, rest):
 FRACTIONS = {"x": _scans("A", 0.50, {"B": 0.25, "A+B": 0.10, "vacuum": 0.05}),
              "y": _scans("B", 0.50, {"A": 0.20, "B+A": 0.10, "vacuum": 0.05}),
              "c": _scans("A", 0.60, {"vacuum": 0.05})}
+FRACTIONS["x2"] = FRACTIONS["x"]   # a repeat of x: the same planted fractions, fresh layouts and noise
 # what a phase's fraction means under each rule: the area where it is present, or where it dominates
 PRESENT = {ph: {ph} | {m for m, w in MIXTURES.items() if ph in w} for ph in PHASES}
 DOMINANT = {ph: {ph} | {m for m, w in MIXTURES.items() if max(w, key=w.get) == ph} for ph in PHASES}
@@ -48,7 +55,8 @@ WEAK_LIMITS = {"fit": 0.45, "noise": 0.10}
 RULE_SETTINGS = {"percentile_threshold": 90, "share_threshold": 0.3, "weak_measure": "fit", "weak_limit": WEAK_LIMITS["fit"]}
 CALIBRATION_ERROR = 0.02       # the planted scan's q step is 2% off its Au reference
 SHARE_SCAN = (0.15, 0.2, 0.25, 0.3, 0.4)
-TOLERANCES = {"same_seed": 0.0, "scan_order": 0.005, "planted": 0.05, "intensity": 0.02, "intensity_relative": 0.10}
+TOLERANCES = {"same_seed": 0.0, "scan_order": 0.005, "planted": 0.05, "intensity": 0.02, "intensity_relative": 0.10,
+              "joined_sample": 0.01}
 
 
 def _quiet(fn, *args, **kwargs):
@@ -61,11 +69,11 @@ def _quiet(fn, *args, **kwargs):
 
 def write_planted_data(root, scale_y=1.0):
     """Samples x (A 50% ± 5 by scan, B 25%, A+B overlap 10%, vacuum 5%), y (B 50% ± 5, A 20%, B+A overlap 10%,
-    vacuum 5%; intensity times scale_y) and the control c (A 60% ± 5, vacuum 5%, no B), three 32 x 32 scans
-    each, and the two CIFs. Returns the planted label maps."""
+    vacuum 5%; intensity times scale_y), the control c (A 60% ± 5, vacuum 5%, no B) and x2 (x's fractions with
+    fresh layouts and noise), three 32 x 32 scans each, and the two CIFs. Returns the planted label maps."""
     q = np.arange(LENGTH) * STEP
     maps = {}
-    for k, sub in enumerate(("x", "y", "c")):
+    for k, sub in enumerate(("x", "y", "c", "x2")):
         scale = scale_y if sub == "y" else 1.0
         maps[sub] = synthetic.write_sample(root, sub, DATETIMES[sub], FRACTIONS[sub], PHASES, q, scale=scale,
                                            seed=10 + k, mixtures=MIXTURES)
@@ -230,10 +238,12 @@ def run_guarantees(out_dir):
         rows.append(dict(guarantee=name, mask_rule=rule, nmf_input="-" if rescale is None else _input_name(rescale),
                          status=status, measured=measured, waits_for="-" if status == "holds" else waits_for, detail=detail))
 
-    fits = {}
+    fits, fits_diff, fits_joined = {}, {}, {}
     for rescale in (True, False):
         fits[rescale] = (_analyse(data, ["x", "y"], runs, seed=7, rescale=rescale),
                          _analyse(data2, ["x", "y"], runs, seed=7, rescale=rescale))
+        fits_diff[rescale] = _analyse(data, ["x", "y", "x2"], runs, seed=7, rescale=rescale)
+        fits_joined[rescale] = _analyse(data, ["x", "y", "c"], runs, seed=7, rescale=rescale)
     r1, _ = fits[True]
 
     # 1. the same seed gives the same output
@@ -253,6 +263,43 @@ def run_guarantees(out_dir):
         diff = float(np.max(np.abs(merged["measured"] - merged["measured_other"])))
         add("Scan order does not matter", rule, True, _status(diff <= TOLERANCES["scan_order"]),
             "largest change of a scan's measured fraction %.4f" % diff, "-", "subfolders loaded as x, y and as y, x")
+
+    # every output names the fit that made it; the ID changes with the seed, the count and the samples
+    r5 = _analyse(data, ["x", "c"], runs, seed=7)
+    _quiet(r1.mask_rule_comparison, n_boot=200)
+    _quiet(r1.sample_contrasts)
+    _quiet(r1.sample_contrasts, all_rules=True)
+    tables = ("per_scan_table.csv", "per_sample_summary.csv", "mask_rule_comparison.csv", "mask_rule_summary.csv",
+              "sample_contrasts.csv", "sample_contrasts_all_rules.csv")
+    named = {t: sorted(set(pd.read_csv(os.path.join(r1.run_dir, t))["fit_id"].astype(str))) for t in tables}
+    tables_ok = all(v == [r1.fit_id] for v in named.values())
+    with open(os.path.join(r1.run_dir, "run_record.json"), encoding="utf-8") as f:
+        steps = json.load(f)["steps"]
+    record_ok = any(st["step"] == "NMF_decompose" and st.get("resolved", {}).get("fit_id") == r1.fit_id for st in steps)
+    first_id = r2.fit_id
+    _quiet(r2.NMF_decompose, 3, verbose=False, seed=8)
+    other_seed = r2.fit_id
+    _quiet(r2.NMF_decompose, 4, verbose=False, seed=7)
+    other_count = r2.fit_id
+    ids_ok = first_id == r1.fit_id and len({r1.fit_id, other_seed, other_count, r5.fit_id}) == 4
+    add("Every output names the fit that made it", "-", True, _status(tables_ok and record_ok and ids_ok),
+        "%d of %d tables carry the fit's ID only; run record: %s; same scans and seed give the same ID: %s; another seed, "
+        "count or sample list gives a new one: %s" % (sum(v == [r1.fit_id] for v in named.values()), len(tables), record_ok,
+                                                       first_id == r1.fit_id, len({r1.fit_id, other_seed, other_count, r5.fit_id}) == 4),
+        "-", "fit %s of x and y, seed 7; refitted with seed 8 (%s), with 4 components (%s), and x with c (%s)"
+        % (r1.fit_id, other_seed, other_count, r5.fit_id))
+
+    # runs from different fits are not combined
+    joined = combine_runs([r1.run_dir, r2.run_dir])   # r2's saved table is from its first fit, the same as r1's
+    try:
+        combine_runs([r1.run_dir, r5.run_dir])
+        refused = False
+    except ValueError:
+        refused = True
+    add("Runs from different fits are not combined", "-", True, _status(refused and len(joined) == len(r1.scan_table)),
+        "two runs of the same fit join into %d rows (one fit's %d): %s; a fit of x and y with a fit of x and c is refused: %s"
+        % (len(joined), len(r1.scan_table), len(joined) == len(r1.scan_table), refused), "-",
+        "sendepsic.compare.combine_runs on the runs' per_scan_table.csv")
 
     # 3. planted fractions are recovered; 4. doubling one sample's intensity leaves its fractions;
     # 6. the scan-to-scan interval of a sample covers its planted fraction
@@ -285,22 +332,56 @@ def run_guarantees(out_dir):
                 "the rule choice (decision 2)", "y at twice the counts, same layouts; the fit is joint, so x can move too")
 
             worst_cov, missed = 0.0, []
-            rng = np.random.default_rng(0)
             for (sub, ph), g in m.groupby(["sample", "phase"]):
                 f = g["measured"].to_numpy()
-                boots = rng.choice(f, size=(2000, len(f)), replace=True).mean(axis=1)
-                lo, hi = np.percentile(boots, [2.5, 97.5])
+                lo, hi = t_interval(f)
                 target = g["planted"].mean()
                 if not lo <= target <= hi:
                     missed.append("%s %s (planted %.0f%%, interval %.1f-%.1f%%)" % (sub, ph, 100 * target, 100 * lo, 100 * hi))
                 worst_cov = max(worst_cov, abs(f.mean() - target))
             add("The scan-to-scan interval covers the planted fraction", rule, rescale, _status(not missed),
                 ("all 4 intervals cover" if not missed else "%d of 4 intervals miss: " % len(missed) + "; ".join(missed)),
-                "the rule choice (decision 2)", "bootstrap 95%% interval of the mean over each sample's 3 scans (planted "
+                "the rule choice (decision 2)", "t 95%% interval of the mean over each sample's 3 scans (planted "
                 "50%%, 45%% and 55%% for its main phase); largest gap between mean and planted %.1f points" % (100 * worst_cov))
 
+            # a planted difference between samples is found (x against y), and none where none is planted (x
+            # against x2), from one joint fit of x, y and x2
+            md, _ = _measured(fits_diff[rescale], maps, rule)
+            contrasts = sample_contrasts(md.rename(columns={"phase": "component", "measured": "fraction"}))
+            planted = md.groupby(["sample", "phase"])["planted"].mean()
+            wrong, parts = [], []
+            for _, c in contrasts.iterrows():
+                if c["sample_b"] == "x2" and c["sample_a"] == "y":
+                    continue
+                ph, a, b = c["component"], c["sample_a"], c["sample_b"]
+                should_differ = (a, b) == ("x", "y")
+                sign = np.sign(planted[(a, ph)] - planted[(b, ph)])
+                ok = (bool(c["excludes_zero"]) and np.sign(c["difference"]) == sign) if should_differ else not c["excludes_zero"]
+                parts.append("%s − %s %s %+.1f (%+.1f to %+.1f)" % (a, b, ph, 100 * c["difference"], 100 * c["ci_low"],
+                                                                     100 * c["ci_high"]))
+                if not ok:
+                    wrong.append("%s − %s %s" % (a, b, ph))
+            add("A planted difference between samples is found, and none where none is planted", rule, rescale,
+                _status(not wrong), ("as planted" if not wrong else "wrong: " + ", ".join(wrong)) + "; " + "; ".join(parts),
+                "the rule choice (decision 2)", "one joint fit of x, y and x2 (x2 repeats x's fractions); Welch t 95% "
+                "intervals over 3 scans each, in points; x and y should differ in both phases with the planted sign, x and "
+                "x2 in neither")
+
+            # adding a sample to the fit leaves the others' fractions
+            mj, _ = _measured(fits_joined[rescale], maps, rule)
+            merged = m.merge(mj, on=["sample", "scan", "phase"], suffixes=("", "_joined"))
+            moved = (merged["measured_joined"] - merged["measured"]).abs()
+            moved_out = (merged["measured_outside_overlap_joined"] - merged["measured_outside_overlap"]).abs()
+            worst = merged.loc[moved.idxmax()]
+            add("Adding a sample to the fit leaves the others' fractions", rule, rescale,
+                _status(moved.max() <= TOLERANCES["joined_sample"]),
+                "fractions of x and y move by up to %.1f points (%s %s, scan %s: %.1f%% -> %.1f%%); outside the overlap "
+                "regions by up to %.1f points" % (100 * moved.max(), worst["sample"], worst["phase"], worst["scan"],
+                                                  100 * worst["measured"], 100 * worst["measured_joined"], 100 * moved_out.max()),
+                "the rule choice (decision 2)",
+                "x and y fitted together, then fitted again with the control c (A 60%, no B); same seed and count")
+
     # 5. a control without a phase gets no label for it
-    r5 = _analyse(data, ["x", "c"], runs, seed=7)
     phases5 = _component_phase(r5)
     labels = _label_components(r5, os.path.join(data, "cif"), 1)
     wrong = [lv for lv, lab in labels.items() if lab == "B"]

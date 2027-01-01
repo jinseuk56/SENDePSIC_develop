@@ -35,6 +35,8 @@ from .feature_extract import feature_extract
 from .runrecord import new_run_dir, RunRecord, recorded
 from .reference import read_au_references, reference_spread, match_reference
 from .masks import RULES as MASK_RULES, component_masks, describe_rule, weak_pattern_values as _weak_measure_values
+from .compare import (input_identity, fit_identity, t_interval, sample_contrasts as _sample_contrasts, main_ring,
+                      component_name)
 
 
 def _format_scan_step(step):
@@ -872,7 +874,13 @@ class radial_profile_analysis():
 
     def NMF_decompose(self, num_comp, scale_crop=True, rescale_SI=False, max_normalize=False, rescale_0to1=True, profile_type="variance", verbose=True, tolerance=1E-4, coeff_map_type="absolute", seed=None):
         """seed: sets the NMF input order (and any other random draw of the fit); None draws a new
-        one, which is printed and recorded so the fit can be repeated exactly."""
+        one, which is printed and recorded so the fit can be repeated exactly.
+        num_comp is the user's declared count; component_sweep can suggest one, but nothing is chosen
+        automatically (the report puts the two side by side).
+        After the fit: fit_id (from the data the NMF saw, its q values, the samples and scans, the count,
+        the seed and the fit settings) and input_id (the same without count, seed and settings) name the
+        fit in the run record and in every table made from it; main_ring_q and component_names name
+        each component by its loading vector's strongest peak, e.g. 'LV3 (0.276 Å⁻¹)'."""
         
         self.num_comp = num_comp
         self.NMF_profile_type = profile_type
@@ -929,6 +937,25 @@ class radial_profile_analysis():
         self.run_SI.ini_DR(method="nmf", num_comp=num_comp, result_visual=verbose, intensity_range=coeff_map_type, tolerance=tolerance)
         self.nmf_reconstruction_err = getattr(self.run_SI.DR, 'reconstruction_err_', None)
 
+        # the fit's identity (from the data the NMF saw and the fit settings) and each component's main ring
+        si = self.run_SI
+        samples_flat = [sub for i, sub in enumerate(self.subfolders) for _ in self.loaded_data_path[i]]
+        scans = [(sub, os.path.basename(adr), int(c.shape[0]), int(c.shape[1]))
+                 for sub, adr, c in zip(samples_flat, flat_adr, si.coeffs_reshape)]
+        q = None if profile_type == "zernike" else np.asarray(si.dat_dim_range, dtype=float)
+        self.input_id = input_identity(si.dataset_flat, q, scans, profile_type)
+        self.fit_settings = {"num_comp": int(num_comp), "seed": int(self.nmf_seed), "tolerance": float(tolerance),
+                             "max_iter": int(si.DR.max_iter), "method": "NMF, nndsvda start, mu solver"}
+        self.fit_id = fit_identity(self.input_id, self.fit_settings)
+        self.main_ring_q = [main_ring(q, v) for v in si.DR_comp_vectors]
+        self.component_names = [component_name(lv, qm) for lv, qm in enumerate(self.main_ring_q)]
+        print("fit ID %s (NMF input %s) of %s" % (self.fit_id, self.input_id, ", ".join(self.subfolders)))
+        print("components: " + "; ".join(self.component_names))
+        if getattr(self, "run_record", None) is not None and getattr(self, "_record_depth", 1) <= 1:
+            self.run_record.resolve(fit_id=self.fit_id, input_id=self.input_id, fit_samples=list(self.subfolders),
+                                    main_ring_q=self.main_ring_q, component_names=self.component_names,
+                                    component_count=self._count_check())
+
 
     def NMF_result(self, lv_show=None, transparency_percentile=100, visual_title=True, title_font_size=10, save_figure=False):
         if self.global_save:
@@ -950,9 +977,9 @@ class radial_profile_analysis():
         fig, ax = plt.subplots(1, 1, figsize=(6, 4), dpi=100)
         for lv in range(self.num_comp):
             if self.NMF_profile_type == "zernike":
-                tmp_ax, = ax.plot(self.run_SI.DR_comp_vectors[lv], self.color_rep[lv+1], label="lv %d"%(lv+1))
+                tmp_ax, = ax.plot(self.run_SI.DR_comp_vectors[lv], self.color_rep[lv+1], label=self._component_label(lv))
             else:
-                tmp_ax, = ax.plot(self.x_axis, self.run_SI.DR_comp_vectors[lv], self.color_rep[lv+1], label="lv %d"%(lv+1))
+                tmp_ax, = ax.plot(self.x_axis, self.run_SI.DR_comp_vectors[lv], self.color_rep[lv+1], label=self._component_label(lv))
 
             shadow_effect = path_effects.withStroke(linewidth=3, foreground='gray')
             tmp_ax.set_path_effects([shadow_effect])
@@ -1121,6 +1148,14 @@ class radial_profile_analysis():
         counting noise differs spread differently, so look at each dataset's maps before choosing a limit."""
         return self._split_by_scan(self._weak_values(measure))
 
+    def _component_label(self, lv, ring_only=False):
+        """'LV3 (0.276 Å⁻¹)' (or ' (0.276 Å⁻¹)' with ring_only), from the current fit's main rings."""
+        names = getattr(self, "component_names", None)
+        name = names[lv] if names is not None and lv < len(names) else "LV%d" % (lv + 1)
+        if ring_only:
+            return name[len("LV%d" % (lv + 1)):]
+        return name
+
     def _split_by_scan(self, per_scan):
         """A flat per-scan list (in loading order) as [subfolder][scan]."""
         out, k = [], 0
@@ -1205,7 +1240,7 @@ class radial_profile_analysis():
                     ax_twin.plot(self.x_axis, self.int_sf[key], label=key, linestyle=":")
                 ax_twin.legend(loc="right")
             # ax_lv[0].set_facecolor("lightgray")
-            fig_lv.suptitle("Loading vector %d"%(lv+1))
+            fig_lv.suptitle("Loading vector %d"%(lv+1) + self._component_label(lv, ring_only=True))
         
             if mask_rule == "percentile":
                 print("threshold coefficient value for loading vector %d = %f"%(lv+1, mask_info["thresholds"][lv]))
@@ -1516,7 +1551,7 @@ class radial_profile_analysis():
                     else:
                         fig_lv, ax_lv = plt.subplots(2, 2, figsize=(14, 14), dpi=100)
                     ax_lv[0, 0].plot(self.x_axis, self.run_SI.DR_comp_vectors[lv], self.color_rep[lv+1])
-                    ax_lv[0, 0].set_title("Loading vector %d"%(lv+1))
+                    ax_lv[0, 0].set_title("Loading vector %d"%(lv+1) + self._component_label(lv, ring_only=True))
                     peaks = find_peaks(self.run_SI.DR_comp_vectors[lv], prominence=prominence_lv)[0]
                     
                     peaks = peaks * self.pixel_size_inv_Ang
@@ -1704,7 +1739,7 @@ class radial_profile_analysis():
                             else:
                                 fig_lv, ax_lv = plt.subplots(2, 2, figsize=(14, 14), dpi=100)
                             ax_lv[0, 0].plot(self.x_axis, self.run_SI.DR_comp_vectors[lv], self.color_rep[lv+1])
-                            ax_lv[0, 0].set_title("Loading vector %d"%(lv+1))
+                            ax_lv[0, 0].set_title("Loading vector %d"%(lv+1) + self._component_label(lv, ring_only=True))
                             peaks = find_peaks(self.run_SI.DR_comp_vectors[lv], prominence=prominence_lv)[0]
 
                             peaks = peaks * self.pixel_size_inv_Ang
@@ -3908,9 +3943,18 @@ class radial_profile_analysis():
         return table
 
 
-    def _scan_rows(self, masks_by_lv, rule, weak_by_scan=None):
-        """Rows of the per-scan table for masks given as [component][subfolder][scan]."""
+    @staticmethod
+    def _weak_check_text(info):
+        """The weak-pattern check of a mask setting as text: 'none' or e.g. 'fit > 0.45'."""
+        if not info or info.get("weak_measure") is None:
+            return "none"
+        return "%s > %g" % (info["weak_measure"], info["weak_limit"])
+
+    def _scan_rows(self, masks_by_lv, rule, weak_by_scan=None, weak_check="none"):
+        """Rows of the per-scan table for masks given as [component][subfolder][scan]. Each row names the
+        fit (fit_id), the component's main ring, the mask rule and the weak-pattern check."""
         rows = []
+        rings = getattr(self, "main_ring_q", None) or [np.nan] * self.num_comp
         for lv in range(self.num_comp):
             k = 0
             for i, sub in enumerate(self.subfolders):
@@ -3918,44 +3962,54 @@ class radial_profile_analysis():
                     mask = np.asarray(masks_by_lv[lv][i][j]) > 0
                     coeff = np.asarray(self.run_SI.coeffs_reshape[k][:, :, lv], dtype=float)
                     weak = int(np.asarray(weak_by_scan[i][j]).sum()) if weak_by_scan is not None else 0
-                    rows.append(dict(sample=sub, scan=os.path.basename(path)[:15], component="LV%d" % (lv + 1),
+                    rows.append(dict(fit_id=getattr(self, "fit_id", None), sample=sub, scan=os.path.basename(path)[:15],
+                                     component="LV%d" % (lv + 1), main_ring_q=rings[lv],
                                      mask_pixels=int(mask.sum()), scan_pixels=int(mask.size),
                                      fraction=float(mask.sum() / mask.size), mean_coefficient=float(coeff.mean()),
                                      mean_coefficient_in_mask=float(coeff[mask].mean()) if mask.any() else np.nan,
-                                     mask_rule=rule, weak_pixels=weak))
+                                     mask_rule=rule, weak_check=weak_check, weak_pixels=weak))
                     k += 1
         return pd.DataFrame(rows)
 
     @staticmethod
     def _sample_summary(table, n_boot, boot_seed, keys=("sample", "component")):
-        """Per group: number of scans, mean fraction, scan-to-scan SD and a bootstrap 95% interval of the mean."""
+        """Per group: number of scans, mean fraction, scan-to-scan SD, a t 95% interval of the mean (it widens
+        as the number of scans falls; the report uses it) and a bootstrap 95% interval (with 3 scans a
+        bootstrap can draw only 10 different resamples, so it comes out too narrow)."""
         rng = np.random.default_rng(boot_seed)
         summary = []
         for key, g in table.groupby(list(keys), sort=False):
             f = g["fraction"].to_numpy()
             boots = rng.choice(f, size=(n_boot, len(f)), replace=True).mean(axis=1)
-            row = dict(zip(keys, key if isinstance(key, tuple) else (key,)))
+            row = {c: g[c].iloc[0] for c in ("fit_id",) if c in g.columns}
+            row.update(zip(keys, key if isinstance(key, tuple) else (key,)))
+            if "main_ring_q" in g.columns:
+                row["main_ring_q"] = g["main_ring_q"].iloc[0]
+            t_low, t_high = t_interval(f)
             row.update(scans=len(f), mean_fraction=float(f.mean()),
                        sd_between_scans=float(f.std(ddof=1)) if len(f) > 1 else np.nan,
+                       t95_low=t_low, t95_high=t_high,
                        ci95_low=float(np.percentile(boots, 2.5)), ci95_high=float(np.percentile(boots, 97.5)))
             summary.append(row)
         return pd.DataFrame(summary)
 
     def per_scan_table(self, n_boot=2000, boot_seed=0, save=True):
-        """One row per scan and component from the current masks (the rule NMF_comparison used): mask
-        pixels, scan pixels, fraction of the scan, mean coefficient over the scan and inside the mask, the
-        mask rule and the scan's weak-pattern pixels. Per sample (subfolder) and component: the mean fraction
-        over its scans, the scan-to-scan SD and a bootstrap 95% interval of the mean (scans resampled with
+        """One row per scan and component from the current masks (the rule NMF_comparison used): the fit ID,
+        the component and its main ring, mask pixels, scan pixels, fraction of the scan, mean coefficient over
+        the scan and inside the mask, the mask rule, the weak-pattern check and the scan's weak-pattern pixels.
+        Per sample (subfolder) and component: the mean fraction over its scans, the scan-to-scan SD, a t 95%
+        interval of the mean (used by the report) and a bootstrap 95% interval (scans resampled with
         replacement, seed boot_seed). Saved as CSV in the run folder."""
         if not hasattr(self, "thresh_coeff_split"):
             raise ValueError("No masks yet: run NMF_comparison first.")
         rule = getattr(self, "mask_rule", "percentile")
-        table = self._scan_rows(self.thresh_coeff_split, rule, getattr(self, "weak_split", None))
-        summary = self._sample_summary(table, n_boot, boot_seed)
-        self.scan_table, self.scan_summary = table, summary
         info = getattr(self, "mask_settings", None) or {"rule": "percentile",
                                                         "percentile_threshold": getattr(self, "percentile_threshold", np.nan)}
-        self.scan_table_settings = {"mask_rule": describe_rule(info), "n_boot": n_boot, "boot_seed": boot_seed}
+        table = self._scan_rows(self.thresh_coeff_split, rule, getattr(self, "weak_split", None), self._weak_check_text(info))
+        summary = self._sample_summary(table, n_boot, boot_seed)
+        self.scan_table, self.scan_summary = table, summary
+        self.scan_table_settings = {"mask_rule": describe_rule(info), "n_boot": n_boot, "boot_seed": boot_seed,
+                                    "fit_id": getattr(self, "fit_id", None)}
         if save:
             table.to_csv(self.run_path("per_scan_table.csv"), index=False)
             summary.to_csv(self.run_path("per_sample_summary.csv"), index=False)
@@ -3970,13 +4024,13 @@ class radial_profile_analysis():
         use (from NMF_comparison) are not changed. The weak-pattern check (weak_measure, weak_limit)
         applies to every rule.
         Saved as mask_rule_comparison.csv (one row per rule, scan and component) and
-        mask_rule_summary.csv (per rule, sample and component: mean, scan-to-scan SD, bootstrap 95%
-        interval) in the run folder. Returns (table, summary)."""
+        mask_rule_summary.csv (per rule, sample and component: mean, scan-to-scan SD, t and bootstrap 95%
+        intervals) in the run folder; every row carries the fit ID. Returns (table, summary)."""
         tables, settings = [], {}
         for rule in rules:
             masks, weak, info = self._component_masks(rule, percentile_threshold, share_threshold, weak_measure, weak_limit)
             by_lv = [self._split_by_scan([m[..., lv] for m in masks]) for lv in range(self.num_comp)]
-            tables.append(self._scan_rows(by_lv, rule, self._split_by_scan(weak)))
+            tables.append(self._scan_rows(by_lv, rule, self._split_by_scan(weak), self._weak_check_text(info)))
             settings[rule] = info["description"]
         table = pd.concat(tables, ignore_index=True)
         summary = self._sample_summary(table, n_boot, boot_seed, keys=("mask_rule", "sample", "component"))
@@ -3989,20 +4043,74 @@ class radial_profile_analysis():
         return table, summary
 
 
+    def sample_contrasts(self, reference=None, all_rules=False, level=0.95, save=True):
+        """Differences between samples within this fit (see sendepsic.compare.sample_contrasts): per component
+        and pair of samples (or each sample against reference), the difference of their mean fractions, its
+        Welch t interval from the two samples' scan-to-scan spreads, the scan counts and whether the interval
+        excludes zero.
+        all_rules=False: from the per-scan table (the rule in use; run per_scan_table first), saved as
+        sample_contrasts.csv. all_rules=True: from mask_rule_comparison's table (every rule), saved as
+        sample_contrasts_all_rules.csv. Nothing corrects for testing many pairs; the report says how many
+        pairs were tested. Returns the table."""
+        source = getattr(self, "rule_table" if all_rules else "scan_table", None)
+        if source is None:
+            raise ValueError("Run %s first." % ("mask_rule_comparison" if all_rules else "per_scan_table"))
+        made_by = set(source["fit_id"].dropna()) if "fit_id" in source.columns else set()
+        if made_by and made_by != {getattr(self, "fit_id", None)}:
+            raise ValueError("The %s is from fit %s, but the current fit is %s: run %s again." % (
+                "mask-rule table" if all_rules else "per-scan table", "/".join(sorted(made_by)), getattr(self, "fit_id", None),
+                "mask_rule_comparison" if all_rules else "per_scan_table"))
+        table = _sample_contrasts(source, reference=reference, level=level)
+        name = "sample_contrasts_all_rules.csv" if all_rules else "sample_contrasts.csv"
+        if all_rules:
+            self.rule_contrasts = table
+        else:
+            self.contrasts = table
+        self.contrast_settings = {"reference": reference, "level": level}
+        if save:
+            table.to_csv(self.run_path(name), index=False)
+            if getattr(self, "run_record", None) is not None and getattr(self, "_record_depth", 1) <= 1:
+                found = int((table["excludes_zero"] == True).sum()) if len(table) else 0
+                self.run_record.resolve(files=[name], pairs_tested=int(len(table)), intervals_excluding_zero=found,
+                                        fit_id=getattr(self, "fit_id", None))
+        return table
+
+    def _count_check(self):
+        """The declared component count beside the counts component_sweep suggests at its suggest threshold
+        (None until both a fit and a sweep exist). same_input: whether the sweep ran on the same NMF input as
+        the fit. differs: the declared count is not among the counts suggested (one per seed)."""
+        plateau = getattr(self, "component_plateau", None)
+        if plateau is None or not hasattr(self, "num_comp") or not hasattr(self, "input_id"):
+            return None
+        t = getattr(self, "count_suggest_threshold", 0.05)
+        row = plateau[np.isclose(plateau["threshold"].astype(float), t)]
+        suggested = sorted({int(v) for c, v in row.iloc[0].items() if str(c).startswith("seed")}) if len(row) else []
+        return {"declared": int(self.num_comp), "suggest_threshold": float(t), "suggested": suggested,
+                "same_input": bool(getattr(self, "component_sweep_input_id", None) == self.input_id),
+                "differs": bool(suggested) and int(self.num_comp) not in suggested}
+
     def component_sweep(self, num_comp_list=tuple(range(2, 15)), seeds=(0, 1, 2), plateau_thresholds=(0.005, 0.01, 0.02, 0.05),
-                        save=True, **nmf_kwargs):
+                        save=True, suggest_threshold=0.05, **nmf_kwargs):
         """NMF reconstruction error for each component count and seed; each fit starts afresh from its seed.
         The plateau rule: the count N after which one more component lowers the error by less than a
         threshold fraction of it; listed for each threshold and seed. The NMF fit in use before the sweep
-        is restored afterwards. Saved (sweep and plateau table, and a figure) in the run folder."""
-        kept = {k: getattr(self, k) for k in ("run_SI", "num_comp", "nmf_seed", "NMF_profile_type", "nmf_params") if hasattr(self, k)}
+        is restored afterwards. Saved (sweep and plateau table, and a figure) in the run folder.
+        The count stays the user's setting (NMF_decompose's num_comp): the sweep only suggests one. The
+        run record and the report put the declared count beside the counts suggested at suggest_threshold
+        (5% by default) and say when they differ, when the sweep ran on the same NMF input as the fit."""
+        if suggest_threshold not in plateau_thresholds:
+            plateau_thresholds = tuple(plateau_thresholds) + (suggest_threshold,)
+        kept = {k: getattr(self, k) for k in ("run_SI", "num_comp", "nmf_seed", "NMF_profile_type", "nmf_params", "fit_id",
+                                              "input_id", "fit_settings", "main_ring_q", "component_names",
+                                              "nmf_reconstruction_err") if hasattr(self, k)}
         nmf_kwargs.setdefault("verbose", False)
         rows = []
         try:
             for seed in seeds:
                 for n in num_comp_list:
                     self.NMF_decompose(n, seed=seed, **nmf_kwargs)
-                    rows.append(dict(seed=seed, num_comp=int(n), error=float(self.run_SI.DR.reconstruction_err_)))
+                    rows.append(dict(seed=seed, num_comp=int(n), error=float(self.run_SI.DR.reconstruction_err_),
+                                     input_id=self.input_id))
         finally:
             for k, v in kept.items():
                 setattr(self, k, v)
@@ -4024,6 +4132,9 @@ class radial_profile_analysis():
             plateau.append(row)
         plateau = pd.DataFrame(plateau)
         self.component_sweep_table, self.component_plateau = sweep, plateau
+        inputs = sorted(set(sweep["input_id"]))
+        self.component_sweep_input_id = inputs[0] if len(inputs) == 1 else None
+        self.count_suggest_threshold = suggest_threshold
         if save:
             sweep.to_csv(self.run_path("component_sweep.csv"), index=False)
             plateau.to_csv(self.run_path("component_plateau.csv"), index=False)
@@ -4034,7 +4145,8 @@ class radial_profile_analysis():
             fig.tight_layout(); fig.savefig(self.run_path("component_sweep.png"), dpi=100); plt.close(fig)
             if getattr(self, "run_record", None) is not None:
                 self.run_record.resolve(files=["component_sweep.csv", "component_plateau.csv", "component_sweep.png"],
-                                        plateau=plateau.to_dict(orient="records"))
+                                        plateau=plateau.to_dict(orient="records"), input_id=self.component_sweep_input_id,
+                                        component_count=self._count_check())
         return sweep, plateau
 
 
@@ -4126,7 +4238,14 @@ class radial_profile_analysis():
             
         if hasattr(self, 'num_comp'):
             report.append("## 5. NMF Decomposition & Area Ratios")
-            report.append(f"- **Number of Components**: {self.num_comp}")
+            if getattr(self, "fit_id", None):
+                report.append(f"- **Fit**: `{self.fit_id}` (NMF input `{self.input_id}`), one joint fit of "
+                              f"{', '.join(self.subfolders)}; every table made from it carries this ID, and tables "
+                              "from different fits do not compare (sendepsic.compare.combine_runs refuses to join them)")
+            report.append(f"- **Number of Components**: {self.num_comp} (declared)")
+            if getattr(self, "component_names", None):
+                report.append(f"- **Components** (named by their loading vector's strongest peak): "
+                              f"{'; '.join(self.component_names)}")
             report.append(f"- **Profile Type Decomposed**: `{self.NMF_profile_type}`")
             if hasattr(self, 'nmf_reconstruction_err') and self.nmf_reconstruction_err is not None:
                 report.append(f"- **Reconstruction Error**: {self.nmf_reconstruction_err:.6f}")
@@ -4156,7 +4275,7 @@ class radial_profile_analysis():
                                   "sample it covers.")
                 headers = ["Subfolder", "Sample Filename"]
                 for lv in range(self.num_comp):
-                    headers.append(f"LV{lv+1} Area % (px)")
+                    headers.append(f"{self._component_label(lv)} Area % (px)")
                 
                 rows = []
                 for i, sub in enumerate(self.subfolders):
@@ -4200,25 +4319,66 @@ class radial_profile_analysis():
         if getattr(self, 'scan_summary', None) is not None:
             report.append("## Per-Sample Fractions with Scan-to-Scan Spread")
             report.append(f"Mask rule: {self.scan_table_settings['mask_rule']}. Mean over each sample's scans, the SD between scans, "
-                          f"and a bootstrap 95% interval of the mean ({self.scan_table_settings['n_boot']} resamples). "
-                          "One row per scan: per_scan_table.csv in the run folder.")
-            headers = ["Sample", "Component", "Scans", "Mean Fraction", "SD Between Scans", "95% Interval"]
+                          "and a t 95% interval of the mean, which widens as the number of scans falls (a bootstrap interval "
+                          "is in per_sample_summary.csv; with 3 scans it can draw only 10 different resamples and comes out "
+                          "too narrow). One row per scan: per_scan_table.csv in the run folder.")
+            headers = ["Sample", "Component", "Scans", "Mean Fraction", "SD Between Scans", "95% Interval (t)"]
             lines_ = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
             for _, r in self.scan_summary.iterrows():
                 sd = "-" if not np.isfinite(r["sd_between_scans"]) else f"{100 * r['sd_between_scans']:.1f}%"
-                lines_.append(f"| {r['sample']} | {r['component']} | {int(r['scans'])} | {100 * r['mean_fraction']:.1f}% | {sd} | "
-                              f"{100 * r['ci95_low']:.1f}–{100 * r['ci95_high']:.1f}% |")
+                ci = "-" if not np.isfinite(r["t95_low"]) else f"{100 * r['t95_low']:.1f}–{100 * r['t95_high']:.1f}%"
+                lv = int(str(r['component'])[2:]) - 1
+                lines_.append(f"| {r['sample']} | {self._component_label(lv)} | {int(r['scans'])} | {100 * r['mean_fraction']:.1f}% | "
+                              f"{sd} | {ci} |")
             report.append("\n".join(lines_))
+            report.append("")
+
+        if getattr(self, 'contrasts', None) is not None and len(self.contrasts):
+            c = self.contrasts
+            level = self.contrast_settings.get("level", 0.95)
+            ref = self.contrast_settings.get("reference")
+            found = c[c["excludes_zero"] == True]
+            no_interval = int(c["excludes_zero"].isna().sum())
+            report.append("## Differences Between Samples")
+            report.append(f"Within fit `{getattr(self, 'fit_id', '')}`: for each component, "
+                          + (f"each sample against `{ref}`" if ref is not None else "each pair of samples")
+                          + f" (difference of mean fractions, first minus second), with a Welch t {100 * level:g}% interval "
+                          f"from the two samples' scan-to-scan spreads. {len(c)} differences tested; {len(found)} have an "
+                          f"interval that excludes zero" + (f"; {no_interval} have too few scans for an interval" if no_interval else "")
+                          + f". Nothing corrects for testing many pairs: about 1 in 20 differences that are not real still "
+                          "exclude zero. Every difference: sample_contrasts.csv in the run folder.")
+            if len(found):
+                headers = ["Component", "Samples", "Scans", "Difference", f"{100 * level:g}% Interval"]
+                lines_ = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
+                for _, r in found.iterrows():
+                    lv = int(str(r['component'])[2:]) - 1
+                    lines_.append(f"| {self._component_label(lv)} | {r['sample_a']} − {r['sample_b']} | "
+                                  f"{int(r['scans_a'])}, {int(r['scans_b'])} | {100 * r['difference']:+.1f} points | "
+                                  f"{100 * r['ci_low']:+.1f} to {100 * r['ci_high']:+.1f} |")
+                report.append("\n".join(lines_))
             report.append("")
 
         if getattr(self, 'component_plateau', None) is not None:
             report.append("## Component Count: Plateau Rule")
             report.append("The count after which one more component lowers the reconstruction error by less than the threshold "
-                          "fraction, per seed (component_sweep.csv has every error).")
+                          "fraction, per seed (component_sweep.csv has every error). The count used is the declared one; the "
+                          "sweep only suggests.")
+            check = self._count_check()
+            if check is not None:
+                suggested = ", ".join(str(n) for n in check["suggested"]) or "none"
+                text = (f"Declared count {check['declared']}; the sweep suggests {suggested} at "
+                        f"{100 * check['suggest_threshold']:g}%")
+                if not check["same_input"]:
+                    text += " (the sweep ran on a different NMF input from the fit, so the two do not compare)"
+                elif check["differs"]:
+                    text += ": **they differ**"
+                else:
+                    text += ": they agree"
+                report.append(text + ".")
             cols = list(self.component_plateau.columns)
             lines_ = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
-            for _, r in self.component_plateau.iterrows():
-                lines_.append("| " + " | ".join(str(r[c]) for c in cols) + " |")
+            for r in self.component_plateau.to_dict(orient="records"):
+                lines_.append("| " + " | ".join(("%g" % r[c]) if c == "threshold" else str(int(r[c])) for c in cols) + " |")
             report.append("\n".join(lines_))
             report.append("")
 
@@ -4277,6 +4437,6 @@ for _name in ("basic_setup", "center_beam_alignment_check", "NMF_decompose", "NM
               "small_area_investigation", "single_phase_investigation", "scattering_range_of_interest", "variance_map",
               "high_variance_map", "Xcorrel", "NMF_summary_save", "NMF_summary_save_specific", "summary_save",
               "summary_save_specific", "sum_edx", "check_edx_energy", "per_scan_table", "component_sweep",
-              "mask_rule_comparison"):
+              "mask_rule_comparison", "sample_contrasts"):
     if hasattr(radial_profile_analysis, _name):
         setattr(radial_profile_analysis, _name, recorded(getattr(radial_profile_analysis, _name)))
