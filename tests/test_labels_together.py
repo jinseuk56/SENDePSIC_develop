@@ -132,6 +132,44 @@ def check_two_rings_are_too_few(tmp):
     assert rows == {} and rounds == []
 
 
+def check_passes_but_fits_no_component(tmp):
+    """The film's rings are A's, but every component also has a clear peak off them: no label, as before, and the
+    text names A instead of saying that no structure beats chance. The status, and with it the synthesis, is unchanged."""
+    off = 0.317
+    comps = {"LV%d" % (k + 1): comp(A[k], A[k + 4], off, clear=3) for k in range(4)}
+    rows, rounds, accepted = read(comps, {"A": A, "B": B})
+    assert accepted == [] and all(r["structure"] is None for r in rows.values()) and rounds[-1]["passed"] == ["A"], rounds
+    assert rounds[-1]["tests"]["A"]["chance_all"] <= 0.05
+    assert rounds[-1]["reason"].startswith("A beats chance (explains 8 of 9") and "no component has all" in rounds[-1]["reason"]
+    assert labels.no_structure_text(rounds) == "undecided: A beats chance but fits no single component"
+    assert labels.no_structure_text([{"passed": ["A", "B"]}]) == "undecided: A and B beat chance but fit no single component"
+    rows, rounds, _ = read({"LV1": comp(0.21, 0.38), "LV2": comp(0.30, 0.475), "LV3": comp(0.65, 0.33)}, {"A": A})     # A does not pass
+    assert "passed" not in rounds[-1] and labels.no_structure_text(rounds) == "undecided: no structure beats chance", rounds
+    assert rounds[-1]["reason"].startswith("no structure explains the rings better than chance: the best, A, explains")
+    # an accepted structure first, then one that passes but fits no component left: "not explained", with the reason
+    two = {"LV1": comp(A[0], A[3]), "LV2": comp(A[2], A[4]), "LV3": comp(A[5], A[7]), "LV4": comp(A[6], A[1])}
+    two.update({"LV%d" % (k + 5): comp(B[a], B[b], 0.317, clear=3) for k, (a, b) in enumerate([(1, 3), (4, 0), (6, 8), (9, 11)])})
+    rows, rounds, accepted = read(two, {"A": A, "B": B})
+    assert [n for n, _ in accepted] == ["A"] and rows["LV5"]["structure"] is None and rounds[-1].get("passed") == ["B"], rounds
+    # through label_together: label, reason, table, synthesis
+    data = os.path.join(tmp, "data_no_component")
+    guarantees.write_planted_data(data)
+    q, ring = np.arange(guarantees.LENGTH) * STEP, lambda n2: np.sqrt(n2) / guarantees.PHASES["A"]
+    rng = np.random.default_rng(0)
+    profiles = np.array([guarantees._ring_profile(q, [ring(a), ring(b), 0.305], (1.0, 0.5, 0.3), rng=rng)
+                         for a, b in ((1, 4), (2, 6), (3, 8), (5, 2))])
+    pa = quiet(phase_analysis, output_dir=os.path.join(tmp, "no_component"))
+    quiet(pa.phase_matching_initialization, str_path=[os.path.join(data, "cif", n + ".cif") for n in ("A", "B")],
+          target_structures=["A", "B"], profile=profiles, num_comp=4, num_sub=1,
+          crop_q=[0.15, guarantees.Q_RANGE[1]], profile_step=STEP, sample_names=["film"], fit_id="fit1")
+    t = quiet(pa.label_together, ring_width=guarantees.PLANTED_RING_WIDTH)
+    assert set(t["label"]) == {"undecided: A beats chance but fits no single component"} and set(t["status"]) == {"undecided"}, \
+        t[["label", "reason"]].to_string()
+    assert all(r.startswith("A beats chance (") for r in t["reason"])
+    assert all(v[1] == [] for v in component_labels(pa, 1, 4).values())
+    assert "A beats chance but fits no single component" in quiet(pa.summary_report)
+
+
 def check_random_rings(tmp):
     """Random rings: a structure is accepted in about the chance limit's share of samples, not more (200 samples; the
     5% limit plus three times its counting scatter)."""
@@ -351,7 +389,7 @@ def check_heavy_atom_symmetry(tmp):
 
 
 CHECKS = [check_three_peaks, check_distinct_rings, check_few_rings_labeled, check_weak_and_clear_peaks_off, check_rivals,
-          check_two_phases, check_two_rings_are_too_few, check_random_rings, check_planted_profiles, check_one_sample_contrasts,
+          check_two_phases, check_two_rings_are_too_few, check_passes_but_fits_no_component, check_random_rings, check_planted_profiles, check_one_sample_contrasts,
           check_too_large_areas, check_old_area_names, check_heavy_atom_symmetry, check_leader_by_evidence,
           check_leader_without_label, check_lookalike_lead, check_leader_in_tables]
 

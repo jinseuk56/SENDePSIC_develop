@@ -286,6 +286,17 @@ def label_text(status, candidates, label):
     return "undecided between " + " and ".join(sorted(candidates))
 
 
+def no_structure_text(rounds):
+    """The label where no structure was accepted in a sample (read_together's rounds): either none beats chance, or
+    one does but no single component has all its deciding peaks on its rings."""
+    passed = [name for r in rounds for name in r.get("passed", [])]
+    if not passed:
+        return "undecided: no structure beats chance"
+    if len(passed) == 1:
+        return "undecided: %s beats chance but fits no single component" % passed[0]
+    return "undecided: %s beat chance but fit no single component" % " and ".join(passed)
+
+
 def cif_library_id(paths):
     """ID of a set of CIF files from their names and contents (order does not matter). A file that cannot
     be read counts by its name only, marked as missing."""
@@ -485,6 +496,8 @@ def read_together(components, reflections, q_range, spacing, scale_bound=0.05, c
        rings covers more of the q range, so it would be hit more often by chance; rings a structure leaves out
        count against it (ring_evidence).
     6. The components left over are read again on the rings not yet explained.
+    A structure can pass step 3 and still be nobody's label, because no component left holds all its deciding peaks on
+    the structure's rings. It is not accepted then; the round names it in "passed" and its reason says so.
     Returns (rows {component: dict}, rounds: a list with every round's test of every structure)."""
     rows, rounds = {}, []
     left = [c for c in components if np.any(components[c]["clear"])]
@@ -515,20 +528,27 @@ def read_together(components, reflections, q_range, spacing, scale_bound=0.05, c
         order = sorted(tests, key=lambda n: (tests[n]["chance_all"], tests[n]["chance"], -tests[n]["explained"], len(tried[n])))
         info = {"rings": q[rings], "tests": tests, "accepted": None, "reason": ""}
         rounds.append(info)
-        winner, mine = None, []
+        winner, mine, passed = None, [], []
         for name in order:
             t = tests[name]
             if t["chance_all"] > chance_limit or t["explained"] < min_rings:
                 break
+            passed.append(name)
             mine = [c for c in left if fits(c, name, t["factor"])]
             if mine:
                 winner = name
                 break
         if winner is None:
             best = order[0] if order else None
-            info["reason"] = ("no structure explains the rings better than chance" + ("" if best is None else
-                              ": the best, %s, explains %d of %d, and random rings do as well in %.1f%% of the draws (limit %g%%)"
-                              % (best, tests[best]["explained"], tests[best]["of"], 100 * tests[best]["chance_all"], 100 * chance_limit)))
+            result = lambda n: "explains %d of %d, and random rings do as well in %.1f%% of the draws (limit %g%%)" % (
+                tests[n]["explained"], tests[n]["of"], 100 * tests[n]["chance_all"], 100 * chance_limit)
+            if passed:
+                info["passed"] = passed
+                info["reason"] = "; ".join("%s beats chance (%s), but no component has all its deciding peaks on its rings"
+                                           % (n, result(n)) for n in passed)
+            else:
+                info["reason"] = "no structure explains the rings better than chance" + (
+                    "" if best is None else ": the best, %s, %s" % (best, result(best)))
             break
         t = tests[winner]
         rivals = {c: [] for c in mine}
@@ -583,7 +603,7 @@ def leading_phase(peaks, row, rounds, reflections, calibration_uncertainty=0.005
       min_rings rings): the label, its rivals and any other that holds the peaks. The leader has the most ring
       evidence (ring_evidence, on the rings that decided the round), which need not be the structure accepted
       first; lead = its evidence over the runner-up's (inf when no other structure holds the peaks).
-    - Not explained, or no structure beats chance: among the structures of the last round with a test that hold
+    - Not explained, or no structure accepted: among the structures of the last round with a test that hold
       the component's deciding peaks, the one random rings match least often (the order read_together tries
       them in); no evidence ratio (lead is nan).
     Returns {"leading_phase", "runner_up", "lead", "leading_chance"}: leading_chance is how often random rings do
