@@ -475,7 +475,7 @@ def holds_peaks(peaks, reflections, factor, calibration_uncertainty):
 
 
 def read_together(components, reflections, q_range, spacing, scale_bound=0.05, calibration_uncertainty=0.005,
-                  chance_limit=0.05, min_rings=3, draws=RANDOM_DRAWS, seed=0):
+                  chance_limit=0.05, min_rings=3, draws=RANDOM_DRAWS, seed=0, known=None):
     """Labels for the components of one sample, read together.
 
     components: {component: {"q", "q_error", "significance", "clear", "decides"}} (component_peaks; without "decides"
@@ -498,6 +498,7 @@ def read_together(components, reflections, q_range, spacing, scale_bound=0.05, c
     6. The components left over are read again on the rings not yet explained.
     A structure can pass step 3 and still be nobody's label, because no component left holds all its deciding peaks on
     the structure's rings. It is not accepted then; the round names it in "passed" and its reason says so.
+    known: a dict that keeps the chance tests, for reading the same components again with another chance_limit.
     Returns (rows {component: dict}, rounds: a list with every round's test of every structure)."""
     rows, rounds = {}, []
     left = [c for c in components if np.any(components[c]["clear"])]
@@ -521,12 +522,19 @@ def read_together(components, reflections, q_range, spacing, scale_bound=0.05, c
         idx = np.flatnonzero(new)
         rings = idx[distinct_rings(q[idx], e[idx], w[idx], spacing)] if len(idx) else idx
         if len(rings) < min_rings:
-            rounds.append({"rings": q[rings], "accepted": None, "tests": {},
+            rounds.append({"rings": q[rings], "rings_error": e[rings], "rings_clear": k[rings], "accepted": None, "tests": {},
                            "reason": "%d distinct ring%s left, at least %d needed" % (len(rings), "" if len(rings) == 1 else "s", min_rings)})
             break
-        tests = chance_levels(q[rings], e[rings], k[rings], tried, scale_bound, calibration_uncertainty, q_range, spacing, draws, seed)
+        key = (tuple(left), tuple(rings), tuple(tried))
+        if known is not None and key in known:
+            tests = known[key]
+        else:
+            tests = chance_levels(q[rings], e[rings], k[rings], tried, scale_bound, calibration_uncertainty, q_range, spacing, draws, seed)
+            if known is not None:
+                known[key] = tests
+        tests = {name: dict(t) for name, t in tests.items()}
         order = sorted(tests, key=lambda n: (tests[n]["chance_all"], tests[n]["chance"], -tests[n]["explained"], len(tried[n])))
-        info = {"rings": q[rings], "tests": tests, "accepted": None, "reason": ""}
+        info = {"rings": q[rings], "rings_error": e[rings], "rings_clear": k[rings], "tests": tests, "accepted": None, "reason": ""}
         rounds.append(info)
         winner, mine, passed = None, [], []
         for name in order:
@@ -580,6 +588,86 @@ def read_together(components, reflections, q_range, spacing, scale_bound=0.05, c
             cover = coverage(p["q"], p["q_error"], reflections[row["structure"]], row["factor"], calibration_uncertainty, q_range)
             row["own_chance"] = float(np.prod(cover[on]))     # reported: that its own peaks lie there by chance
     return rows, rounds, accepted
+
+
+def beyond_limit(rounds, reflections, q_range, spacing, scale_bound=0.05, calibration_uncertainty=0.005, chance_limit=0.05,
+                 min_rings=3, draws=RANDOM_DRAWS, seed=0, widen=2.0):
+    """Structures whose rings fit only at, or beyond, the limit of the q factor (1 +- scale_bound), from read_together's
+    rounds. Without this a CIF farther off the data than the limit just does not explain the rings, and nothing says why.
+    No label is changed.
+
+    reflections: {structure: array of q}, reaching as far as the wider range needs. Three cases:
+    - an accepted structure whose q factor sits at the limit, or that explains more of its round's rings beyond it;
+    - a structure not accepted in the last round that beats chance beyond the limit: the q factor may go widen (2)
+      times as far, random rings get the same freedom, and the same rule holds (at least min_rings rings, random rings
+      doing as well in at most chance_limit of the draws, every structure tried counted);
+    - the structure that came closest in the last round, when its q factor sits at the limit and it does not beat chance.
+    Returns {structure: dict}: "accepted", "at_limit" (the factor inside the limit sits at it), "factor" (the best one in
+    the wider range; in the third case the one at the limit), "explained" of "of" rings, "chance" (as chance_all; nan for an
+    accepted structure) and "beats_chance"."""
+    out = {}
+    if scale_bound <= 0:
+        return out
+    wide = widen * scale_bound
+    outside = lambda f: abs(f - 1) > scale_bound + FACTOR_STEP / 2
+    for info in rounds:
+        name = info["accepted"]
+        if name is None:
+            continue
+        t = info["tests"][name]
+        use = t["used"]
+        f, on = shared_factor(info["rings"][use], info["rings_error"][use], reflections[name], wide, calibration_uncertainty)
+        at_limit = abs(t["factor"] - 1) > scale_bound - FACTOR_STEP / 2
+        if at_limit or (outside(f) and on.sum() > t["explained"]):
+            out[name] = {"accepted": True, "at_limit": bool(at_limit), "factor": f, "explained": int(on.sum()),
+                         "of": int(use.sum()), "chance": np.nan, "beats_chance": True}
+    last = rounds[-1] if rounds else None
+    if last is None or last["accepted"] is not None or not last["tests"]:
+        return out
+    tests = chance_levels(last["rings"], last["rings_error"], last["rings_clear"], {n: reflections[n] for n in last["tests"]},
+                          wide, calibration_uncertainty, q_range, spacing, draws, seed)
+    for name, t in tests.items():
+        inside = last["tests"][name]
+        if t["chance_all"] <= chance_limit and t["explained"] >= min_rings and outside(t["factor"]) and t["chance_all"] < inside["chance_all"]:
+            out[name] = {"accepted": False, "at_limit": bool(abs(inside["factor"] - 1) > scale_bound - FACTOR_STEP / 2),
+                         "factor": t["factor"], "explained": t["explained"], "of": t["of"], "chance": t["chance_all"], "beats_chance": True}
+    closest = min(last["tests"], key=lambda n: (last["tests"][n]["chance_all"], last["tests"][n]["chance"], n))
+    t = last["tests"][closest]
+    if closest not in out and t["explained"] >= min_rings and abs(t["factor"] - 1) > scale_bound - FACTOR_STEP / 2:
+        out[closest] = {"accepted": False, "at_limit": True, "factor": t["factor"], "explained": t["explained"], "of": t["of"],
+                        "chance": t["chance_all"], "beats_chance": t["chance_all"] <= chance_limit}
+    return out
+
+
+def limit_text(name, b, scale_bound):
+    """One line on a structure at or beyond the q-factor limit (beyond_limit)."""
+    limit = "the ±%g%% limit" % (100 * scale_bound)
+    if b["accepted"]:
+        if abs(b["factor"] - 1) > scale_bound + FACTOR_STEP / 2:
+            return "%s fits best at a q factor of %.3f, beyond %s (%d of %d rings there)" % (name, b["factor"], limit, b["explained"], b["of"])
+        return "%s sits at %s of the q factor (%.3f)" % (name, limit, b["factor"])
+    chance = "random rings do as well in %s of the draws" % ("under 0.1%" if b["chance"] < 0.001 else "%.1f%%" % (100 * b["chance"]))
+    if abs(b["factor"] - 1) <= scale_bound + FACTOR_STEP / 2:
+        return "%s comes closest and sits at %s of the q factor (%.3f, %d of %d rings); %s" % (name, limit, b["factor"], b["explained"], b["of"], chance)
+    return "%s would explain %d of %d rings at a q factor of %.3f, beyond %s; %s" % (name, b["explained"], b["of"], b["factor"], limit, chance)
+
+
+def same_label(a, b):
+    """Whether two of read_together's rows give the same label (the structure and the structures it is not told from)."""
+    return a["structure"] == b["structure"] and sorted(a["rivals"]) == sorted(b["rivals"])
+
+
+def row_text(row):
+    """The label of one of read_together's rows, in words."""
+    if row["structure"] is None:
+        return "no label"
+    return label_text("undecided" if row["rivals"] else "labeled", [row["structure"]] + list(row["rivals"]), row["structure"])
+
+
+def borderline_text(row, others):
+    """Whether a label hangs on the chance limit: others is {chance limit: read_together's row at that limit}. Empty when
+    the label is the same at every limit."""
+    return "; ".join("%s at a %g%% limit" % (row_text(r), 100 * limit) for limit, r in sorted(others.items()) if not same_label(row, r))
 
 
 # How often the leading phase was the planted one, on planted rings of the nine candidate CIFs of the AM paper data
