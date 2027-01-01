@@ -10,7 +10,10 @@ uses the same weak-pattern check. The check's two measures are scored on the pla
 calibration guarantee runs on a sample with one scan 2% off its Au cross-grating reference. The joint-fit
 guarantees check that every output names its fit, that runs from different fits are not combined, that a
 planted difference between samples is found (and none where none is planted; x2 repeats x's fractions with
-fresh layouts and noise), and how far adding a sample to the fit moves the others' fractions.
+fresh layouts and noise), and how far adding a sample to the fit moves the others' fractions. The phase-label
+guarantees use the labels with margins (sendepsic.labels): planted phases get their labels, the diffuse
+component and the control get none they should not, a look-alike blocks a label only when the label's own
+reflections are not seen, and the instrument's ring width is read correctly from a planted Au scan.
 """
 import warnings
 import contextlib
@@ -44,6 +47,10 @@ FRACTIONS = {"x": _scans("A", 0.50, {"B": 0.25, "A+B": 0.10, "vacuum": 0.05}),
              "y": _scans("B", 0.50, {"A": 0.20, "B+A": 0.10, "vacuum": 0.05}),
              "c": _scans("A", 0.60, {"vacuum": 0.05})}
 FRACTIONS["x2"] = FRACTIONS["x"]   # a repeat of x: the same planted fractions, fresh layouts and noise
+# candidate structures that look like A: a cell twice as large (its rings include all of A's) and a cell 2% larger
+LOOKALIKES = {"A_big": 8.0, "A_2pct": 4.08}
+PLANTED_RING_WIDTH = 2 * np.sqrt(2 * np.log(2)) * 0.006   # full width of the planted rings (synthetic.phase_profile)
+AU_RING_WIDTH = 0.02           # the planted Au scan's ring width (1/Å)
 # what a phase's fraction means under each rule: the area where it is present, or where it dominates
 PRESENT = {ph: {ph} | {m for m, w in MIXTURES.items() if ph in w} for ph in PHASES}
 DOMINANT = {ph: {ph} | {m for m, w in MIXTURES.items() if max(w, key=w.get) == ph} for ph in PHASES}
@@ -70,7 +77,8 @@ def _quiet(fn, *args, **kwargs):
 def write_planted_data(root, scale_y=1.0):
     """Samples x (A 50% ± 5 by scan, B 25%, A+B overlap 10%, vacuum 5%), y (B 50% ± 5, A 20%, B+A overlap 10%,
     vacuum 5%; intensity times scale_y), the control c (A 60% ± 5, vacuum 5%, no B) and x2 (x's fractions with
-    fresh layouts and noise), three 32 x 32 scans each, and the two CIFs. Returns the planted label maps."""
+    fresh layouts and noise), three 32 x 32 scans each, and the CIFs of A, B and the look-alikes of A. Returns
+    the planted label maps."""
     q = np.arange(LENGTH) * STEP
     maps = {}
     for k, sub in enumerate(("x", "y", "c", "x2")):
@@ -78,7 +86,7 @@ def write_planted_data(root, scale_y=1.0):
         maps[sub] = synthetic.write_sample(root, sub, DATETIMES[sub], FRACTIONS[sub], PHASES, q, scale=scale,
                                            seed=10 + k, mixtures=MIXTURES)
     os.makedirs(os.path.join(root, "cif"), exist_ok=True)
-    for name, a in PHASES.items():
+    for name, a in list(PHASES.items()) + list(LOOKALIKES.items()):
         synthetic.write_cubic_cif(os.path.join(root, "cif", name + ".cif"), a)
     return maps
 
@@ -162,6 +170,29 @@ def _label_components(run, cif_dir, sample_index):
            xrd_step_list=[0.0005], xrd_broadening_list=[0.006], xrd_prominence_list=[0.005], num_good_match=2)
     _quiet(pa.best_match_frequency)
     return {comps[k]: pa.frequency_winners["SI1"].get("LV%d" % (k + 1)) for k in range(len(comps))}
+
+
+def _margin_labels(run, cif_dir, sample_index, candidates=("A", "B")):
+    """Labels with margins (sendepsic.labels) of one sample's components, from their mask-mean profiles, with
+    the planted rings' width declared as the ring width. Returns {component: row of the label table}."""
+    from .phase import phase_analysis
+    profiles, comps = [], []
+    for lv in range(run.num_comp):
+        line = np.asarray(run.lv_line_sub[lv][sample_index], dtype=float)
+        if np.all(np.isfinite(line)) and line.max() > 0:
+            profiles.append(line)
+            comps.append(lv)
+    if not profiles:
+        return {}
+    pa = _quiet(phase_analysis, output_dir=os.path.join(os.path.dirname(run.run_dir), "phase"))
+    cifs = [os.path.join(cif_dir, n + ".cif") for n in candidates]
+    _quiet(pa.phase_matching_initialization, str_path=cifs, target_structures=list(candidates), profile=np.array(profiles),
+           num_comp=len(profiles), num_sub=1, crop_q=[0.15, Q_RANGE[1]], profile_step=STEP)
+    _quiet(pa.MMAD_matching, profile_step_list=None, profile_step_sig_figs=[3], profile_prominence=1e-6, max_num_peaks=3,
+           xrd_step_list=[0.0005], xrd_broadening_list=[0.006], xrd_prominence_list=[0.005], num_good_match=2)
+    _quiet(pa.best_match_frequency)
+    table = _quiet(pa.label_with_margins, ring_width=PLANTED_RING_WIDTH)
+    return {comps[k]: r for k, (_, r) in enumerate(table.iterrows())}
 
 
 def _scan_labels(run, maps):
@@ -381,14 +412,58 @@ def run_guarantees(out_dir):
                 "the rule choice (decision 2)",
                 "x and y fitted together, then fitted again with the control c (A 60%, no B); same seed and count")
 
-    # 5. a control without a phase gets no label for it
+    # 5. a control without a phase gets no label for it (labels with margins; today's Frequency labels in the detail)
     phases5 = _component_phase(r5)
-    labels = _label_components(r5, os.path.join(data, "cif"), 1)
-    wrong = [lv for lv, lab in labels.items() if lab == "B"]
-    detail = ", ".join("LV%d (%s-like) -> %s" % (lv + 1, phases5[lv], lab) for lv, lab in sorted(labels.items()))
+    cif_dir = os.path.join(data, "cif")
+    today = _label_components(r5, cif_dir, 1)
+    labels = _margin_labels(r5, cif_dir, 1)
+    wrong = [lv for lv, r in labels.items() if r["status"] == "labeled" and r["label"] == "B"]
+    detail = ", ".join("LV%d (%s-like): %s (today %s)" % (lv + 1, phases5[lv], r["label"], today.get(lv, "-"))
+                       for lv, r in sorted(labels.items()))
     add("A control without a phase gets no label for it", "percentile", True, _status(not wrong),
-        "%d of %d labeled components of control c called B" % (len(wrong), len(labels)),
+        "%d of %d components of control c labeled B (today's Frequency rule: %d)" % (
+            len(wrong), len(labels), sum(1 for lab in today.values() if lab == "B")),
         "decision 3 (how a phase label is decided)", "control c: A 60%, no B; matched against A and B; " + detail)
+
+    # planted phases get their labels: A and B components labeled A and B, the diffuse one no crystalline phase
+    phases1 = _component_phase(r1)
+    expect = {"A": "A", "B": "B", "none": "no crystalline phase"}
+    wrong, parts = [], []
+    for si, sub in enumerate(r1.subfolders):
+        for lv, r in sorted(_margin_labels(r1, cif_dir, si).items()):
+            parts.append("%s LV%d (%s): %s" % (sub, lv + 1, phases1[lv], r["label"]))
+            if r["label"] != expect[phases1[lv]]:
+                wrong.append("%s LV%d" % (sub, lv + 1))
+    add("Planted phases get their labels", "percentile", True, _status(not wrong),
+        ("as planted" if not wrong else "wrong: " + ", ".join(wrong)) + "; " + "; ".join(parts),
+        "decision 3 (how a phase label is decided)", "samples x and y; candidates A and B; ring width %.4f 1/Å declared "
+        "(the planted rings' full width)" % PLANTED_RING_WIDTH)
+
+    # a look-alike blocks a label only when the label's own reflections are not seen
+    wrong, parts = [], []
+    for extra, want in (("A_big", "undecided between A and A_big"), ("A_2pct", "A")):
+        for si, sub in enumerate(r1.subfolders):
+            for lv, r in sorted(_margin_labels(r1, cif_dir, si, candidates=("A", "B", extra)).items()):
+                if phases1[lv] != "A":
+                    continue
+                parts.append("with %s, %s LV%d: %s" % (extra, sub, lv + 1, r["label"]))
+                if r["label"] != want:
+                    wrong.append("%s with %s" % (sub, extra))
+    add("A look-alike blocks a label only when the label's own reflections are not seen", "percentile", True,
+        _status(not wrong), ("as expected" if not wrong else "wrong: " + ", ".join(wrong)) + "; " + "; ".join(parts),
+        "decision 3 (how a phase label is decided)",
+        "A_big (a cell twice A's; its rings include all of A's, so A has no reflection of its own) should leave the A "
+        "components undecided; A_2pct (a cell 2% larger, whose rings part from A's above 0.5 1/Å, where the A profile "
+        "shows rings) should not")
+
+    # the instrument's ring width is read from a planted Au scan
+    au_json = synthetic.write_au_scan(os.path.join(out_dir, "data_au"), "20260101_000000", 0.008, AU_RING_WIDTH)
+    from .reference import au_ring_width
+    measured = au_ring_width(au_json, q_range=(0.3, 0.6))["width"]
+    add("The instrument's ring width is read from the Au scan", "-", None,
+        _status(abs(measured - AU_RING_WIDTH) <= 0.1 * AU_RING_WIDTH),
+        "measured %.4f 1/Å for planted %.4f 1/Å (%+.1f%%)" % (measured, AU_RING_WIDTH, 100 * (measured / AU_RING_WIDTH - 1)),
+        "-", "planted Au scan: gold's rings about an ellipse (a/b = 1.07, tilted 0.5 rad), 4 x 4 frames with counting noise")
 
     # 7. a 2% calibration error is detected and corrected with the Au cross-grating reference
     cal_root = os.path.join(out_dir, "data_calibration")
