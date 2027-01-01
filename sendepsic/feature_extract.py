@@ -121,7 +121,9 @@ class feature_extract():
             print(f"Default figure save path set to: {path}")
         else:
             print("Default figure save path cleared. Figures will display in notebook.")
-    def make_input(self, min_val=0.0, max_normalize=True, rescale_0to1=False, log_scale=False):
+    def make_input(self, min_val=0.0, max_normalize=True, rescale_0to1=False, log_scale=False, seed=None):
+        """seed: the random input order of the fit (and any other draw of the fit); None draws a
+        new seed. The same seed reproduces the old global-state draw after np.random.seed(seed)."""
         # every file must have the same number of channels; otherwise the reshape below
         # would split rows across scan pixels (this happens when calibrations differ)
         for i in range(self.num_img):
@@ -155,7 +157,11 @@ class feature_extract():
         print(np.min(dataset_flat), np.max(dataset_flat))
         self.total_num = len(dataset_flat)
         self.dataset_flat = dataset_flat
-        self.ri = np.random.choice(self.total_num, self.total_num, replace=False)
+        if seed is None:
+            seed = int(np.random.SeedSequence().entropy % (2**32))
+        self.seed = int(seed)
+        self._rng = np.random.RandomState(self.seed)
+        self.ri = self._rng.choice(self.total_num, self.total_num, replace=False)
 
         self.dataset_input = dataset_flat[self.ri]
         self.dataset_input = self.dataset_input.astype(np.float32)
@@ -171,7 +177,7 @@ class feature_extract():
             self.DR_comp_vectors = self.DR.components_
         elif method=="pca":
             self.DR = PCA(n_components=num_comp, whiten=False, 
-                     random_state=np.random.randint(100), svd_solver="auto")
+                     random_state=getattr(self, "_rng", np.random).randint(100), svd_solver="auto")
             self.DR_coeffs = self.DR.fit_transform(self.dataset_input)
             self.DR_comp_vectors = self.DR.components_
         else:

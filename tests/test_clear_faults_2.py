@@ -301,7 +301,9 @@ def check_summary_save_writes(tmp):
     finally:
         os.chdir(cwd)
     assert listing() == before, "files were written into the data folders"
-    assert any(name.endswith("_summary.png") for name in os.listdir(out))
+    # since the run-record batch, outputs go into the run's own folder (before it: the working folder)
+    target = getattr(run, "run_dir", out)
+    assert any(name.endswith("_summary.png") for name in os.listdir(target))
 
 
 CHECKS = [check_rebin_256, check_xcorrel_shift, check_shared_windows, check_outline_patterns,
@@ -311,6 +313,8 @@ CHECKS = [check_rebin_256, check_xcorrel_shift, check_shared_windows, check_outl
 
 if __name__ == "__main__":
     tmp = tempfile.mkdtemp()
+    cwd = os.getcwd()
+    os.chdir(tmp)     # run folders of objects made without output_dir land here, not in the repository
     failures = 0
     try:
         for check in CHECKS:
@@ -321,6 +325,7 @@ if __name__ == "__main__":
                 failures += 1
                 print("FAIL", check.__name__, type(err).__name__, err)
     finally:
+        os.chdir(cwd)
         shutil.rmtree(tmp, ignore_errors=True)
     print("%d of %d checks passed" % (len(CHECKS) - failures, len(CHECKS)))
     sys.exit(1 if failures else 0)

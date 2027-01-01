@@ -134,6 +134,8 @@ CHECKS = [check_common_grid, check_declared_and_same_step, check_scan_step]
 
 if __name__ == "__main__":
     tmp = tempfile.mkdtemp()
+    cwd = os.getcwd()
+    os.chdir(tmp)     # run folders of objects made without output_dir land here, not in the repository
     failures = 0
     try:
         for check in CHECKS:
@@ -144,6 +146,7 @@ if __name__ == "__main__":
                 failures += 1
                 print("FAIL", check.__name__, type(err).__name__, err)
     finally:
+        os.chdir(cwd)
         shutil.rmtree(tmp, ignore_errors=True)
     print("%d of %d checks passed" % (len(CHECKS) - failures, len(CHECKS)))
     sys.exit(1 if failures else 0)
