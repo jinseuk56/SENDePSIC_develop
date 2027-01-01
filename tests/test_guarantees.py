@@ -70,7 +70,13 @@ def check_scorecard(tmp):
     for rule in ("share", "assign"):
         for nmf_input in ("rescaled 0-1", "raw intensity"):
             assert status[("Doubling one sample's intensity leaves its fractions", rule, nmf_input)] == "holds", (rule, nmf_input)
-    assert status[("A 2% calibration error is detected and corrected", "-", "-")] == "skipped"
+    assert status[("A 2% calibration error is detected and corrected", "-", "-")] == "holds"
+    # the weak-pattern check: fit misfit finds the planted vacuum and nothing else, and flags the same pixels when
+    # one sample's counts double, with either NMF input; profile noise is scored too, whatever it gives
+    for nmf_input in ("rescaled 0-1", "raw intensity"):
+        assert status[("The weak-pattern check finds the vacuum", "fit > 0.45", nmf_input)] == "holds", nmf_input
+        assert status[("Doubling one sample's counts leaves the weak-pattern flags", "fit > 0.45", nmf_input)] == "holds"
+        assert ("The weak-pattern check finds the vacuum", "noise > 0.1", nmf_input) in status
     assert set(status.values()) <= {"holds", "known failure", "skipped"}, status
     for name in ("guarantee_scorecard.csv", "guarantee_scorecard.md", "share_threshold_scan.csv"):
         assert os.path.exists(os.path.join(tmp, "card", name))

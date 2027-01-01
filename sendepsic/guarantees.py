@@ -5,8 +5,11 @@ analysis on them (runs in out_dir/runs) and writes a scorecard: for each guarant
 today, the measured size, and what it waits for. A guarantee that does not hold is reported as a
 known failure with its size, not hidden; once the decisions it waits for are made, the same checks
 are the acceptance tests of the new code. The fraction guarantees run under each mask rule
-(sendepsic.masks) and with the NMF input rescaled 0-1 or not, so the rules can be compared.
+(sendepsic.masks) and with the NMF input rescaled 0-1 or not, so the rules can be compared; every rule
+uses the same weak-pattern check. The check's two measures are scored on the planted vacuum, and the
+calibration guarantee runs on a sample with one scan 2% off its Au cross-grating reference.
 """
+import warnings
 import contextlib
 import io
 import os
@@ -39,7 +42,11 @@ PRESENT = {ph: {ph} | {m for m, w in MIXTURES.items() if ph in w} for ph in PHAS
 DOMINANT = {ph: {ph} | {m for m, w in MIXTURES.items() if max(w, key=w.get) == ph} for ph in PHASES}
 
 RULES = ("percentile", "share", "assign")
-RULE_SETTINGS = {"percentile_threshold": 90, "share_threshold": 0.3, "weak_floor": 8.0}
+# the weak-pattern limits: fit misfit 0.45 sits in the gap between the planted vacuum (0.66 and up) and the
+# other pixels (0.22 and below); profile noise has no gap on the planted scans, and 0.10 flags 99% of the vacuum
+WEAK_LIMITS = {"fit": 0.45, "noise": 0.10}
+RULE_SETTINGS = {"percentile_threshold": 90, "share_threshold": 0.3, "weak_measure": "fit", "weak_limit": WEAK_LIMITS["fit"]}
+CALIBRATION_ERROR = 0.02       # the planted scan's q step is 2% off its Au reference
 SHARE_SCAN = (0.15, 0.2, 0.25, 0.3, 0.4)
 TOLERANCES = {"same_seed": 0.0, "scan_order": 0.005, "planted": 0.05, "intensity": 0.02, "intensity_relative": 0.10}
 
@@ -93,7 +100,8 @@ def _component_phase(run):
 def _rule_masks(run, rule, **overrides):
     """Masks per scan (flat loading order) under one rule, from the run's fit."""
     st = dict(RULE_SETTINGS, **overrides)
-    masks, _, _ = run._component_masks(rule, st["percentile_threshold"], st["share_threshold"], st["weak_floor"])
+    masks, _, _ = run._component_masks(rule, st["percentile_threshold"], st["share_threshold"], st["weak_measure"],
+                                       st["weak_limit"])
     return masks
 
 
@@ -146,6 +154,57 @@ def _label_components(run, cif_dir, sample_index):
            xrd_step_list=[0.0005], xrd_broadening_list=[0.006], xrd_prominence_list=[0.005], num_good_match=2)
     _quiet(pa.best_match_frequency)
     return {comps[k]: pa.frequency_winners["SI1"].get("LV%d" % (k + 1)) for k in range(len(comps))}
+
+
+def _scan_labels(run, maps):
+    """The planted label map of every loaded scan, in loading order."""
+    return [maps[sub][os.path.basename(path)[:15]] for i, sub in enumerate(run.subfolders) for path in run.loaded_data_path[i]]
+
+
+def _weak_flags(run, measure):
+    """Pixels the weak-pattern check flags with one measure at its planted limit, per scan (loading order)."""
+    return [~(v <= WEAK_LIMITS[measure]) for v in run._weak_values(measure)]
+
+
+def write_calibration_data(root):
+    """Sample x with its third scan's q step written 2% too large, and the Au reference (true step) in
+    root/au_xgrating. Returns (label maps, name of the planted scan, Au reference folder)."""
+    q = np.arange(LENGTH) * STEP
+    maps = synthetic.write_sample(root, "x", DATETIMES["x"], FRACTIONS["x"], PHASES, q, seed=10, mixtures=MIXTURES)
+    wrong = DATETIMES["x"][2]
+    synthetic.write_scan(os.path.join(root, "x", wrong), wrong, maps[wrong], PHASES, q, rng=np.random.default_rng(99),
+                         mixtures=MIXTURES, file_step=STEP * (1 + CALIBRATION_ERROR))
+    au = os.path.join(root, "au_xgrating")
+    synthetic.write_au_reference(au, "20260101_000000", STEP)
+    return {"x": maps}, wrong, au
+
+
+def _ring_offset(run, scan_name):
+    """Largest distance (1/Å) between phase A's planted rings from 0.4 to 0.72 1/Å and the peaks of a scan's
+    mean variance profile near them (peak positions refined by a parabola through three channels)."""
+    j = [os.path.basename(p)[:15] for p in run.loaded_data_path[0]].index(scan_name)
+    sig = run.radial_var_split[0][j]
+    profile = np.asarray(sig.data, dtype=float).mean(axis=(0, 1))
+    step = sig.axes_manager[-1].scale
+    q = np.arange(len(profile)) * step
+    worst = 0.0
+    for ring in synthetic.ring_positions(PHASES["A"], 0.72):
+        if ring < 0.4:
+            continue
+        window = np.where(np.abs(q - ring) <= 0.025)[0]
+        k = window[np.argmax(profile[window])]
+        a, b, c = profile[k - 1], profile[k], profile[k + 1]
+        shift = 0.5 * (a - c) / (a - 2 * b + c) if (a - 2 * b + c) != 0 else 0.0
+        worst = max(worst, abs((k + shift) * step - ring))
+    return worst
+
+
+def _calibration_run(root, out, **kwargs):
+    from .radial_profile import radial_profile_analysis
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        run = _quiet(radial_profile_analysis, root, ["x"], LENGTH, 10, None, [], [], verbose=False, output_dir=out, **kwargs)
+    return run, [str(w.message) for w in caught]
 
 
 def _input_name(rescale):
@@ -250,9 +309,43 @@ def run_guarantees(out_dir):
         "%d of %d labeled components of control c called B" % (len(wrong), len(labels)),
         "decision 3 (how a phase label is decided)", "control c: A 60%, no B; matched against A and B; " + detail)
 
-    # 7. written down, not testable yet
-    add("A 2% calibration error is detected and corrected", "-", None, "skipped", "-",
-        "the reference-ring code (Au cross-grating, decided 17 Dec)", "needs the per-session scale factor")
+    # 7. a 2% calibration error is detected and corrected with the Au cross-grating reference
+    cal_root = os.path.join(out_dir, "data_calibration")
+    _, wrong, au = write_calibration_data(cal_root)
+    plain, _ = _calibration_run(cal_root, runs)
+    named, messages = _calibration_run(cal_root, runs, au_reference=au)
+    fixed, _ = _calibration_run(cal_root, runs, au_reference=au, au_correct=True)
+    au_warn = [m for m in messages if "Au cross-grating" in m]
+    others = [d for d in DATETIMES["x"] if d != wrong]
+    detected = len(au_warn) == 1 and wrong in au_warn[0] and not any(d in au_warn[0] for d in others)
+    before, after = _ring_offset(plain, wrong), _ring_offset(fixed, wrong)
+    match = named.au_matches[0][[os.path.basename(p)[:15] for p in named.loaded_data_path[0]].index(wrong)]
+    add("A 2% calibration error is detected and corrected", "-", None, _status(detected and after <= STEP / 2),
+        "the warning names %s only (%+.2f%% from the Au scan): %s; its A rings sit up to %.4f 1/Å off without the "
+        "reference and %.4f 1/Å off with the correction (half a channel is %.3f)"
+        % (wrong, 100 * match["au_difference"], detected, before, after, STEP / 2),
+        "-", "sample x with scan %s written with a q step 2%% too large; Au reference file with the true step" % wrong)
+
+    # 8. the weak-pattern check: does it find the planted vacuum, and does it flag the same pixels when
+    # one sample's intensity doubles?
+    for rescale in (True, False):
+        ra, rb = fits[rescale]
+        labels = np.concatenate([lab.ravel() for lab in _scan_labels(ra, maps)])
+        vacuum = labels == "vacuum"
+        for measure in ("fit", "noise"):
+            flags_a = np.concatenate([f.ravel() for f in _weak_flags(ra, measure)])
+            flags_b = np.concatenate([f.ravel() for f in _weak_flags(rb, measure)])
+            found, other = float(flags_a[vacuum].mean()), float(flags_a[~vacuum].mean())
+            add("The weak-pattern check finds the vacuum", "%s > %g" % (measure, WEAK_LIMITS[measure]), rescale,
+                _status(found >= 0.99 and other <= 0.01),
+                "vacuum flagged %.1f%%, other pixels flagged %.1f%%" % (100 * found, 100 * other),
+                "a measure that separates vacuum from sharp rings", "planted vacuum: 5% of each scan")
+            changed = int(np.sum(flags_a != flags_b))
+            add("Doubling one sample's counts leaves the weak-pattern flags", "%s > %g" % (measure, WEAK_LIMITS[measure]),
+                rescale, _status(changed == 0), "%d of %d pixels flagged differently" % (changed, flags_a.size),
+                "a measure that separates vacuum from sharp rings",
+                "samples x and y, with y at twice the counts; its counting noise is then smaller by a factor 1.4, so a "
+                "pixel near the limit can rightly cross it")
 
     # the share rule's threshold: largest error and mask precision at each value
     scan_rows = []
@@ -270,9 +363,10 @@ def run_guarantees(out_dir):
     lines = ["# Guarantee Scorecard", "",
              "Planted scans: simple cubic phases A (a = 4.0 Å) and B (a = 5.0 Å), overlap regions (A+B: A 0.6, B 0.4; "
              "B+A: B 0.6, A 0.4) and a vacuum region, 32 x 32 pixels, three scans per sample, q step %.3g 1/Å; "
-             "3 components, NMF seed 7. Mask rules: percentile %g; share >= %g; assign; weak-signal floor %g for share "
-             "and assign." % (STEP, RULE_SETTINGS["percentile_threshold"], RULE_SETTINGS["share_threshold"],
-                              RULE_SETTINGS["weak_floor"]), "",
+             "3 components, NMF seed 7. Mask rules: percentile %g; share >= %g; assign; every rule leaves out the "
+             "pixels whose %s misfit is above %g (weak patterns)." % (STEP, RULE_SETTINGS["percentile_threshold"],
+                                                                      RULE_SETTINGS["share_threshold"], RULE_SETTINGS["weak_measure"],
+                                                                      RULE_SETTINGS["weak_limit"]), "",
              "| Guarantee | Mask rule | NMF input | Status | Measured | Waits for |", "| --- | --- | --- | --- | --- | --- |"]
     lines += ["| %s | %s | %s | %s | %s | %s |" % (r.guarantee, r.mask_rule, r.nmf_input, r.status, r.measured, r.waits_for)
               for r in card.itertuples()]
