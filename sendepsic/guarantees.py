@@ -267,6 +267,37 @@ def random_ring_samples(cif_dir, samples=100, components=7, candidates=("A", "B"
     return wrong / samples
 
 
+def leader_samples(cif_dir, samples=40, components=7, draws=400, seed=0):
+    """Planted rings of A read together against A, B, A_big and A_2pct (a look-alike 2% off A, inside the scale
+    bound), with leading_phase. Returns a list of (status, label, candidates, leader, lead) per component."""
+    from .labels import read_together, leading_phase
+    from .utils import cif_rings
+    lo, hi = 0.15, Q_RANGE[1]
+    refl = {n: cif_rings(os.path.join(cif_dir, n + ".cif"), lo / 1.05, hi / 0.95)[0] for n in ("A", "B", "A_big", "A_2pct")}
+    rng = np.random.default_rng(seed)
+    out = []
+    for _ in range(samples):
+        rings = refl["A"] * rng.uniform(0.96, 1.04)
+        rings = rings[(rings > lo + STEP) & (rings < hi - STEP)]
+        comps = {}
+        for c in range(components):
+            while True:
+                q = rng.choice(rings, 3, replace=False) * (1 + rng.normal(0, 0.0015, 3))
+                if np.min(np.diff(np.sort(q))) > 2 * STEP:
+                    break
+            e = np.array([1e-4, 8e-4, 4.5e-3])
+            comps["LV%d" % (c + 1)] = {"q": q + rng.normal(0, 1, 3) * e * np.array([1, 1, 0.4]), "q_error": e,
+                                       "significance": np.array([300.0, 20.0, 1.5]), "clear": np.array([True, True, False])}
+        rows, rounds, _ = read_together(comps, refl, (lo + STEP, hi - STEP), STEP, draws=draws)
+        for c, p in comps.items():
+            r = rows[c]
+            lp = leading_phase(p, r, rounds, refl)
+            status = "labeled" if r["structure"] and not r["rivals"] else "undecided" if r["structure"] else "none"
+            out.append((status, r["structure"], sorted([r["structure"]] + list(r["rivals"])) if r["structure"] else [],
+                        lp["leading_phase"], lp["lead"]))
+    return out
+
+
 def _family_labels(out_dir, cif_dir):
     """Labels with margins of three planted profiles, matched against A and B: B's (100) ring with its second
     and third orders only (FAMILY), the whole A pattern and the whole B pattern, each with counting-like noise.
@@ -718,6 +749,22 @@ def run_guarantees(out_dir):
     add("Random rings get no label", "-", None, _status(share <= 0.10),
         "a structure accepted in %.0f%% of 100 samples of seven components with random rings" % (100 * share), "-",
         "chance limit 5%, counting every structure tried; 100 samples can show up to 10% by counting scatter")
+    leaders = leader_samples(cif_dir)
+    named = [x for x in leaders if x[0] == "labeled"]
+    alike = [x for x in leaders if x[0] == "undecided"]
+    same = sum(x[3] == x[1] for x in named)
+    big = [x for x in alike if x[4] >= 3]
+    few = [r for _, r in together.iterrows() if r["status"] == "labeled"]
+    same_few = sum(r["leading_phase"] == r["label"] for r in few)
+    ok = (same == len(named) and same_few == len(few) and not big and all(x[2] == ["A", "A_2pct"] for x in alike))
+    add("An undecided component names its leader, never as a label", "-", None, _status(ok),
+        "labeled: leader = label in %d of %d planted and %d of %d few-ring components; undecided between A and its "
+        "look-alike A_2pct: %d of %d, labels kept, leads %s, leader A in %.0f%% (a coin flip, as the lead says)" % (
+            same, len(named), same_few, len(few), len(alike), len(leaders),
+            "%.2f–%.2f×" % (min(x[4] for x in alike), max(x[4] for x in alike)) if alike else "-",
+            100 * np.mean([x[3] == "A" for x in alike]) if alike else 0), "-",
+        "40 samples of seven components on A's rings, candidates A, B, A_big and A_2pct; the toy CIFs give no lead "
+        "of 3× or more, so how often a large lead is right is measured on the AM paper's CIFs (labels.LEAD_GUIDE)")
 
     # the synthesis: each component's orientations come from its own areas
     cells = _synthesis_orientations(cif_dir)

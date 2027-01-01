@@ -455,6 +455,14 @@ def ring_evidence(cover, on):
     return value + (k * np.log(k / n) + (n - k) * np.log(1 - k / n) if k < n else 0.0)
 
 
+def holds_peaks(peaks, reflections, factor, calibration_uncertainty):
+    """True when the deciding peaks of a component (component_peaks: its clear peaks among the most prominent;
+    without "decides", every clear peak) all lie on the rings at this q factor."""
+    decides = np.asarray(peaks.get("decides", peaks["clear"]), dtype=bool)
+    on = on_rings(peaks["q"], peaks["q_error"], reflections, factor, calibration_uncertainty)
+    return bool(decides.any() and np.all(on[decides]))
+
+
 def read_together(components, reflections, q_range, spacing, scale_bound=0.05, calibration_uncertainty=0.005,
                   chance_limit=0.05, min_rings=3, draws=RANDOM_DRAWS, seed=0):
     """Labels for the components of one sample, read together.
@@ -487,8 +495,7 @@ def read_together(components, reflections, q_range, spacing, scale_bound=0.05, c
         return on_rings(peaks["q"], peaks["q_error"], reflections[name], factor, calibration_uncertainty)
 
     def fits(c, name, factor):
-        decides = np.asarray(components[c].get("decides", components[c]["clear"]), dtype=bool)
-        return bool(decides.any() and np.all(on_structure(components[c], name, factor)[decides]))
+        return holds_peaks(components[c], reflections[name], factor, calibration_uncertainty)
 
     while left and tried:
         q = np.concatenate([components[c]["q"] for c in left])
@@ -553,3 +560,75 @@ def read_together(components, reflections, q_range, spacing, scale_bound=0.05, c
             cover = coverage(p["q"], p["q_error"], reflections[row["structure"]], row["factor"], calibration_uncertainty, q_range)
             row["own_chance"] = float(np.prod(cover[on]))     # reported: that its own peaks lie there by chance
     return rows, rounds, accepted
+
+
+# How often the leading phase was the planted one, on planted rings of the nine candidate CIFs of the AM paper data
+# (candidate_phase/new_selected, rings of at least 2% of the strongest), seven components of three rings per
+# sample (a main ring, a clear second and a weak third), 40 samples per CIF, pure and with two foreign components,
+# default settings; 4,320 components (the eighteenth batch, test folder leadingphase_20261221). A guide to reading a
+# lead, not a guarantee: it depends on the candidates, and no leader is right when the right CIF is not a candidate.
+LEAD_GUIDE = ("on planted rings of the nine AM-paper candidate CIFs, a lead under 1.5× named the planted phase in 53% of "
+              "cases (a coin flip), 1.5–3× in 56%, 3× or more in 88% (96% outside look-alikes such as alpha-FAPbI3 and "
+              "alpha-FAPbBr3, whose rings differ only by their lattice size; alpha-FAPbI3 itself 71%). Where no structure "
+              "beat chance, the leader was the planted phase in 71% of cases when random rings did as well in under 15% "
+              "of the draws, 70% at 15–50% and 53% above 50%")
+
+
+def leading_phase(peaks, row, rounds, reflections, calibration_uncertainty=0.005):
+    """The phase that leads for one component, whatever its label, from read_together's row and rounds.
+    The label is not changed: a lead is reported beside it.
+
+    - Labeled, or undecided between candidates: the structures of the component's round whose rings hold its
+      deciding peaks at their shared q factor and whose ring evidence was compared (they explain at least
+      min_rings rings): the label, its rivals and any other that holds the peaks. The leader has the most ring
+      evidence (ring_evidence, on the rings that decided the round), which need not be the structure accepted
+      first; lead = its evidence over the runner-up's (inf when no other structure holds the peaks).
+    - Not explained, or no structure beats chance: among the structures of the last round with a test that hold
+      the component's deciding peaks, the one random rings match least often (the order read_together tries
+      them in); no evidence ratio (lead is nan).
+    Returns {"leading_phase", "runner_up", "lead", "leading_chance"}: leading_chance is how often random rings do
+    as well as the leader, counting every structure and both tests (chance_all). Empty when no structure holds
+    the deciding peaks."""
+    out = {"leading_phase": "", "runner_up": "", "lead": np.nan, "leading_chance": np.nan}
+    if row.get("structure") is not None:
+        tests = rounds[row["round"] - 1]["tests"]
+        evidence = {row["structure"]: 1.0}
+        for name, t in tests.items():
+            ratio = t.get("ratio", np.nan)
+            if name != row["structure"] and np.isfinite(ratio) and holds_peaks(peaks, reflections[name], t["factor"],
+                                                                               calibration_uncertainty):
+                evidence[name] = float(ratio)
+        order = sorted(evidence, key=lambda n: (-evidence[n], tests[n]["chance_all"], n))
+        lead = evidence[order[0]] / evidence[order[1]] if len(order) > 1 else np.inf
+        out.update(leading_phase=order[0], runner_up=order[1] if len(order) > 1 else "", lead=float(lead),
+                   leading_chance=float(tests[order[0]]["chance_all"]))
+        return out
+    tested = [x for x in rounds if x["tests"]]
+    if not tested:
+        return out
+    tests = tested[-1]["tests"]
+    holding = [n for n, t in tests.items() if holds_peaks(peaks, reflections[n], t["factor"], calibration_uncertainty)]
+    order = sorted(holding, key=lambda n: (tests[n]["chance_all"], tests[n]["chance"], -tests[n]["explained"],
+                                           len(reflections[n]), n))
+    if order:
+        out.update(leading_phase=order[0], runner_up=order[1] if len(order) > 1 else "",
+                   leading_chance=float(tests[order[0]]["chance_all"]))
+    return out
+
+
+def _times(x):
+    return "%.1f×" % x if x < 10 else "%.0f×" % x
+
+
+def lead_text(leading, runner_up, lead, chance, status):
+    """One line on the leading phase (leading_phase's fields and the label's status), for tables and reports."""
+    if not isinstance(leading, str) or not leading:
+        return "-"
+    lead = float(lead) if lead is not None else np.nan
+    if not np.isfinite(lead) and np.isinf(lead):
+        ahead = "no other structure holds its peaks"
+    elif np.isfinite(lead):
+        ahead = "%s ahead of %s" % (_times(lead), runner_up)
+    else:
+        return "%s; random rings do as well in %.0f%% of the draws" % (leading, 100 * float(chance))
+    return "%s (%s)" % (leading, ahead) if status == "labeled" else "%s, %s" % (leading, ahead)

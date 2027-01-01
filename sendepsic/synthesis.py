@@ -25,12 +25,13 @@ import numpy as np
 import pandas as pd
 
 from . import texture
+from .labels import lead_text
 from .runrecord import RunRecord, new_run_dir
 
 TABLE_RULES = {"together": ("together_labels", "label_together", "labels read together"),
                "margins": ("margin_labels", "label_with_margins", "labels with margins")}
 LABEL_RULES = ("together", "margins", "median", "frequency", "diff", "today")
-COLUMNS = ["Sample", "Scan", "Component", "Label", "Label From", "Area %", "Orientation From",
+COLUMNS = ["Sample", "Scan", "Component", "Label", "Label From", "Leading Phase", "Lead", "Area %", "Orientation From",
            "Beam (Out-of-Plane)", "Scan x (In-Plane)"]
 
 
@@ -179,6 +180,22 @@ def _diff_label(pa, i, lv_name):
     return None, None
 
 
+def component_leaders(pa, label_rule="together"):
+    """{(sample index from 0, "LV#"): (leading phase, lead)} from the labels read together (label_together's
+    leading_phase columns); empty for the other label rules. The lead is a hint beside the label, never the label."""
+    t = getattr(pa, "together_labels", None) if pa is not None and label_rule == "together" else None
+    if t is None or "leading_phase" not in getattr(t, "columns", ()):
+        return {}
+    out = {}
+    for _, r in t.iterrows():
+        leader = r["leading_phase"] if isinstance(r["leading_phase"], str) and r["leading_phase"] else None
+        if leader is None:
+            continue
+        text = lead_text(leader, r["runner_up"], r["lead"], r["leading_chance"], r["status"])
+        out[(int(str(r["sample"])[2:]) - 1, str(r["component"]))] = (leader, text[len(leader):].strip(" ,;()") or "-")
+    return out
+
+
 def component_labels(pa, num_sub, num_comp, label_rule="together"):
     """{(sample index from 0, "LV#"): (label text, crystals for the orientation cells, where the label comes from)}."""
     if label_rule not in LABEL_RULES:
@@ -299,6 +316,7 @@ def synthesis_table(rpa, pa, acom=None, cif_paths=None, min_correlation=0.0, lab
     fit = check_one_fit(rpa, pa, acom, areas, allow_mixed, reason)
     infos = infos if infos is not None else phase_infos(cif_paths, min_correlation)
     labels = component_labels(pa, len(rpa.subfolders), rpa.num_comp, label_rule)
+    leaders = component_leaders(pa, label_rule)
     masks = getattr(rpa, "thresh_coeff_split", None)
     rows = []
     for i, sub in enumerate(rpa.subfolders):
@@ -310,7 +328,8 @@ def synthesis_table(rpa, pa, acom=None, cif_paths=None, min_correlation=0.0, lab
                 mask = np.asarray(masks[lv][i][j]) if masks else None
                 area = "%.1f" % (100 * np.sum(mask > 0) / mask.size) if mask is not None else "N/A"
                 oop, ip, where = component_orientation(acom, areas, i + 1, lv + 1, scan, j, mask, phases, infos)
-                rows.append([sub, scan, lv_name, label, source, area, where, oop, ip])
+                leader, lead = leaders.get((i, lv_name), ("-", "-"))
+                rows.append([sub, scan, lv_name, label, source, leader, lead, area, where, oop, ip])
     table = pd.DataFrame(rows, columns=COLUMNS)
     acom_settings = {}
     for name in sorted(areas.values()):
@@ -362,7 +381,8 @@ def comprehensive_scientific_synthesis(rpa, pa, acom_pkl_path, crystal_system='c
                       + (f"; one q factor per structure within {100 * st['scale_bound']:g}%, chance at most "
                          f"{100 * st['chance_limit']:g}%" if "chance_limit" in st else "")
                       + "). \"Undecided between X and Y\" gets an orientation cell for each candidate; \"not explained\", \"no "
-                        "crystalline phase\" and \"no peak above the noise\" get none")
+                        "crystalline phase\" and \"no peak above the noise\" get none. Leading Phase and Lead name the phase "
+                        "that leads for the component and by how much; they never change the label")
     elif label_rule == "margins":
         st = info["label_settings"] or {}
         report.append("- **Labels**: labels with margins (label_with_margins"
