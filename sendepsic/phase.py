@@ -14,7 +14,7 @@ from .utils import (
 )
 from .runrecord import new_run_dir, RunRecord, recorded
 from .labels import (fit_peaks, first_place, own_reflections, is_lookalike, seen, label_text, cif_library_id,
-                     significant_peaks, measured_broadening, fit_q_factor, family_text, scaled_pair,
+                     significant_peaks, measured_broadening, fit_q_factor, family_text, scaled_pair, scale_to_peaks,
                      NO_PHASE, NO_PEAK, SIGNIFICANT)
 from .reference import read_au_references, match_reference, au_ring_width
 
@@ -516,7 +516,8 @@ class phase_analysis:
     def label_with_margins(self, ring_width=None, au_reference=None, calibration_uncertainty=0.005,
                            position_error="fitted", width_factor=2.0, lookalike_tolerance=None, min_intensity=0.05,
                            seen_prominence=0.01, max_seen_peaks=12, peaks="significant", broadening="measured",
-                           significance=SIGNIFICANT, max_peaks=12, scale_bound=0.05, family_tolerance=None, save=True):
+                           significance=SIGNIFICANT, max_peaks=12, scale_bound=0.05, family_tolerance=None,
+                           scaled_first_place=None, save=True):
         """Labels that survive the measurement's own uncertainty (see sendepsic.labels for the rule). Today's
         Diff, Frequency and Median rules are not changed.
 
@@ -542,11 +543,16 @@ class phase_analysis:
           themselves, unbroadened, otherwise the peaks simulated at the sharpest screened broadening) and, with
           broadening="screened", the profile peaks that count as seen.
         scale_bound: the q factor of each structure that can come first (data q = factor x CIF q) is fitted
-          to the significant peaks within 1 +- scale_bound and reported, not used to choose. Real crystals need
-          not match an ideal CIF, so a few percent is expected; so with broadening="measured" the look-alike
-          check lets each structure take its own factor within this bound, and a candidate that then explains
-          every significant peak about as well as the winner leaves the label undecided. The measured-width
-          simulation covers the crop widened by this bound, so reflections just outside the crop are seen.
+          to the significant peaks within 1 +- scale_bound and reported. Real crystals need not match an ideal
+          CIF, so a few percent is expected; so with broadening="measured" the look-alike check lets each
+          structure take its own factor within this bound, and a candidate that then explains every significant
+          peak about as well as the winner leaves the label undecided. The measured-width simulation covers
+          the crop widened by this bound, so reflections just outside the crop are seen.
+        scaled_first_place: the first-place test (rule b) also lets each structure take its own q factor within
+          the scale bound (labels.scale_to_peaks) before the peak and calibration uncertainty is applied, so a
+          CIF a few percent off the data does not lose to an unrelated structure. Default (None): on with
+          broadening="measured" (since the fourteenth batch), off with "screened"; False gives the thirteenth
+          batch's test.
         family_tolerance: a component whose significant peaks are orders of one reflection, within each
           peak's error plus this (default half a profile bin), is flagged in reflection_family.
         Saved as labels_with_margins.csv; returns the table."""
@@ -559,6 +565,7 @@ class phase_analysis:
             raise ValueError("broadening: 'measured' or 'screened'")
         if position_error not in ("fitted", "half_bin") and not isinstance(position_error, (int, float)):
             raise ValueError("position_error: 'fitted', 'half_bin' or a number (1/Å)")
+        scaled_first = (broadening == "measured") if scaled_first_place is None else bool(scaled_first_place)
         ms = self.matching_settings
         step = getattr(self, "profile_step", None) or ms["profile_step_list"][0]
         tolerance = lookalike_tolerance if lookalike_tolerance is not None else step
@@ -664,6 +671,9 @@ class phase_analysis:
                         sigma = measured_broadening(sig["width"])
                         sigmas.append(sigma)
                         sims = at_width(p_step, xrd_step, sigma, xp)
+                    if scaled_first and scale_bound > 0:
+                        # each structure at its own best q factor within the scale bound, then the uncertainty test
+                        sims, _ = scale_to_peaks(fp["q"], sims, scale_bound)
                     poss, winners, margin = first_place(fp["q"], errors_of(fp, p_step), sims, calibration_uncertainty)
                     possible |= poss
                     nominal_sets.append(frozenset(winners))
@@ -727,9 +737,11 @@ class phase_analysis:
                     parts = []
                     if fails_settings:
                         parts.append("the winner changes between the %d settings (%s)" % (
-                            len(settings), ", ".join("%s %d" % (n, c) for n, c in sorted(won.items(), key=lambda t: -t[1]))))
+                            len(settings), ", ".join("%s %d" % (n, c) for n, c in sorted(won.items(), key=lambda t: (-t[1], t[0])))))
                     if fails_uncertainty:
-                        parts.append("another structure can come first within the peak and calibration uncertainty")
+                        parts.append("another structure can come first within the peak and calibration uncertainty"
+                                     + (", each at its own q factor within %g%%" % (100 * scale_bound)
+                                        if scaled_first and scale_bound > 0 else ""))
                     reason = "; ".join(parts)
                 # the q factor of each structure that can come first, from the significant peaks at the file step
                 factors = []
@@ -747,7 +759,7 @@ class phase_analysis:
                 row.update(status=status, label=label_text(status, candidates, next(iter(candidates)) if candidates else ""),
                            candidates=", ".join(sorted(candidates)), reason=reason, fails_settings=fails_settings,
                            fails_uncertainty=fails_uncertainty, fails_lookalike=fails_lookalike,
-                           settings_won="; ".join("%s %d" % (n, c) for n, c in sorted(won.items(), key=lambda t: -t[1])),
+                           settings_won="; ".join("%s %d" % (n, c) for n, c in sorted(won.items(), key=lambda t: (-t[1], t[0]))),
                            settings=len(settings),
                            margin=float(min(finite)) if len(finite) == len(margins) and finite else np.nan,
                            broadening=", ".join("%.4f" % s for s in sigmas) if sigmas else "screened",
@@ -769,6 +781,7 @@ class phase_analysis:
                                 "lookalike_tolerance": tolerance, "min_intensity": min_intensity,
                                 "seen_prominence": seen_prominence, "max_seen_peaks": max_seen_peaks,
                                 "scale_bound": scale_bound, "family_tolerance": fam_tol,
+                                "scaled_first_place": scaled_first,
                                 "au_rings": None if au is None else au["rings"], "cif_library": self.cif_library_id}
         if save and getattr(self, "run_dir", None):
             table.to_csv(self.run_path("labels_with_margins.csv"), index=False)
@@ -1621,17 +1634,24 @@ class phase_analysis:
             simulated = ("each candidate simulated once per profile step, broadened to the component's own peak width (the "
                          "median width of its significant peaks; Broadening below, as a Gaussian sigma)"
                          if st.get("broadening", "screened") == "measured" else "each candidate simulated under every screened broadening")
+            scaled = st.get("scaled_first_place", False)
+            own_q = (f", each structure first taking its own q factor within {100 * st['scale_bound']:g}%" if scaled else "")
+            lookalike = (f"a look-alike that explains every significant peak about as well, each structure at its own q factor "
+                         f"within {100 * st['scale_bound']:g}%, leaves the label undecided"
+                         if st.get("broadening", "screened") == "measured" and "scale_bound" in st else
+                         "a look-alike that explains every peak too blocks the label unless one of the label's own reflections is seen")
             report.append(f"A label is given only when it survives the measurement's own uncertainty. The rule matches {matched} "
                           f"against {simulated}. The structure must come first under every setting ({st.get('settings', '-')}), "
                           f"with every peak moved within its position uncertainty ({st['position_error']}) and the q-axis "
-                          f"stretched by up to {100 * st['calibration_uncertainty']:g}%; a look-alike that explains every peak too "
-                          f"blocks the label unless one of the label's own reflections is seen. A component with no significant "
+                          f"stretched by up to {100 * st['calibration_uncertainty']:g}%{own_q}; {lookalike}. A component with no significant "
                           f"peak narrower than {st['width_factor']:g} ring widths is \"no crystalline phase\". Ring width: {width}. "
                           f"CIF library `{st['cif_library']}`. Today's rules above are unchanged. Full table: labels_with_margins.csv.")
             if "scale_bound" in st:
+                use = ("It is used in the first-place test and the look-alike check" if scaled else
+                       "It is reported, not used in the first-place test")
                 report.append(f"q factor: how far the data's rings sit from each candidate's simulated rings (data q = factor x CIF q, "
-                              f"fitted to the significant peaks within {100 * st['scale_bound']:g}%). It is reported, not used "
-                              f"to choose: real crystals need not match an ideal CIF (strain, composition, temperature, "
+                              f"fitted to the significant peaks within {100 * st['scale_bound']:g}%). {use}: real crystals need "
+                              f"not match an ideal CIF (strain, composition, temperature, "
                               f"calibration), so a few percent is expected. Reflection family: the significant peaks are orders "
                               f"of one reflection (or there is one peak), so the label rests on one spacing, which many "
                               f"structures share.")

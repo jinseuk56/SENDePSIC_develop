@@ -15,8 +15,11 @@ guarantees use the labels with margins (sendepsic.labels) with their defaults (s
 from the measured peak width): planted phases get their labels, the diffuse component and the control get none
 they should not, a look-alike within the scale bound (each structure at its own q factor within 5%, so a few
 percent between data and CIF decides nothing) leaves the label undecided and one outside it does not, a CIF whose
-cell is planted 3% larger than the data's is reported with its q factor, a component whose peaks are orders of
-one reflection is flagged, and the instrument's ring width is read correctly from a planted Au scan.
+cell is planted 3% larger than the data's is reported with its q factor and still gets its label (each structure
+takes its own q factor within 5% in the first-place test too), a component whose peaks are orders of one reflection
+is flagged, and the instrument's ring width is read correctly from a planted Au scan. The synthesis guarantees
+check that each component's orientations come from its own areas (per-area and whole-scan ACOM results, planted
+orientations) and that the synthesis refuses an NMF run and phase labels from different fits.
 """
 import warnings
 import contextlib
@@ -221,6 +224,106 @@ def _family_labels(out_dir, cif_dir):
            xrd_step_list=[0.0005], xrd_broadening_list=[0.006], xrd_prominence_list=[0.005], num_good_match=2)
     _quiet(pa.best_match_frequency)
     return _quiet(pa.label_with_margins, ring_width=PLANTED_RING_WIDTH)
+
+
+def _beam_matrix(direction):
+    """An orientation matrix (columns: the crystal directions along scan x, scan y and the beam) whose beam
+    column is the given crystal direction."""
+    b = np.asarray(direction, dtype=float)
+    b = b / np.linalg.norm(b)
+    helper = np.array([1.0, 0.0, 0.0]) if abs(b[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    x = np.cross(helper, b)
+    x /= np.linalg.norm(x)
+    return np.column_stack([x, np.cross(b, x), b])
+
+
+def _orientation_map(directions):
+    """A stand-in for py4DSTEM's orientation map: one match per pattern (or pixel), every one indexed.
+    directions: (..., 3) beam directions."""
+    from types import SimpleNamespace
+    d = np.asarray(directions, dtype=float)
+    m = np.array([_beam_matrix(v) for v in d.reshape(-1, 3)]).reshape(d.shape[:-1] + (1, 3, 3))
+    return SimpleNamespace(matrix=m, corr=np.ones(d.shape[:-1] + (1,)))
+
+
+SYNTHESIS_SCANS = ["20260101_000001", "20260101_000002"]
+
+
+def planted_synthesis_inputs(fit_id="planted"):
+    """Inputs for the synthesis with planted orientations: one sample x, two 4 x 4 scans, two components that
+    are both phase A (as in the fifth batch's finding, where two components with one label got the same cells).
+    In scan 1, LV1 holds the left half and LV2 the right half; in scan 2, LV1 the top and LV2 the bottom.
+    Per-area ACOM result (one dataset per component): LV1's areas are along <001> (300 px in scan 1, 200 px in
+    scan 2) plus one area along <011> (100 px, scan 1); LV2's areas are along <111> (250 and 150 px).
+    Whole-scan ACOM result for scan 1: the left half along <001>, the right half along <111>.
+    Returns (rpa, pa, per-area result, whole-scan result)."""
+    from types import SimpleNamespace
+    left = np.zeros((4, 4), bool); left[:, :2] = True
+    top = np.zeros((4, 4), bool); top[:2] = True
+    masks = [[[left, top]], [[~left, ~top]]]
+    rpa = SimpleNamespace(subfolders=["x"], num_comp=2, thresh_coeff_split=masks, fit_id=fit_id,
+                          loaded_data_path=[["/planted/%s_azimuthal_var.hspy" % d for d in SYNTHESIS_SCANS]],
+                          mask_settings={"description": "planted masks"})
+    labels = pd.DataFrame([dict(sample="SI1", sample_name="x", component="LV%d" % k, status="labeled", label="A",
+                                candidates="A", fit_id=fit_id) for k in (1, 2)])
+    pa = SimpleNamespace(margin_labels=labels, fit_id=fit_id, margin_settings={"scale_bound": 0.05},
+                         cif_library_id="planted-library")
+    per_area = {}
+    areas = {1: [((0, 0, 1), 0, 0, 300), ((0, 1, 1), 0, 1, 100), ((0, 0, 1), 1, 0, 200)],
+             2: [((1, 1, 1), 0, 0, 250), ((1, 1, 1), 1, 0, 150)]}
+    for lv, rows in areas.items():
+        name = "run_2D_DP_sub_index_1_LV%d_clustering" % lv
+        per_area[name + "_orientation_maps"] = {"A": _orientation_map([r[0] for r in rows])}
+        per_area[name + "_num_pixel"] = np.array([r[3] for r in rows])
+        per_area[name + "_source"] = dict(scan=[SYNTHESIS_SCANS[r[1]] for r in rows],
+                                          file_index=np.array([r[1] for r in rows]), area=np.array([r[2] for r in rows]))
+        per_area[name + "_fit_id"] = fit_id
+        per_area[name + "_settings"] = dict(threshold_mode="relative", disk_threshold=0.1, beam_energy_kv=300, layout="list")
+    beams = np.zeros((4, 4, 3)); beams[:, :2] = (0, 0, 1); beams[:, 2:] = (1, 1, 1)
+    whole = {SYNTHESIS_SCANS[0] + "_orientation_maps": {"A": _orientation_map(beams)}}
+    return rpa, pa, per_area, whole
+
+
+def _synthesis_orientations(cif_dir):
+    """The synthesis's orientation cells on planted_synthesis_inputs: {route: {(scan, component): beam cell}},
+    with the cell the whole scan gives (what every component got before the fourteenth batch)."""
+    import py4DSTEM
+    from .synthesis import synthesis_table, phase_info, _orientation_cells
+    crystal = _quiet(py4DSTEM.process.diffraction.Crystal.from_CIF, os.path.join(cif_dir, "A.cif"))
+    infos = {"A": phase_info(crystal)}
+    rpa, pa, per_area, whole = planted_synthesis_inputs()
+    out = {}
+    for route, acom in (("per-area", per_area), ("whole-scan", whole)):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            t, _ = synthesis_table(rpa, pa, acom, infos=infos)
+        out[route] = {(r["Scan"], r["Component"]): (r["Beam (Out-of-Plane)"], r["Orientation From"])
+                      for _, r in t.iterrows()}
+    m = whole[SYNTHESIS_SCANS[0] + "_orientation_maps"]["A"]
+    out["whole scan, every pixel"] = _orientation_cells(m.matrix[..., 0, :, :].reshape(-1, 3, 3), np.ones(16),
+                                                        np.ones(16), infos["A"])[0]
+    return out
+
+
+def _phase_of_run(run, cif_dir, candidates=("A", "B")):
+    """Labels with margins of every sample's components of one run, with the run's fit ID (as the notebooks pass
+    it from the saved profiles). A component with an empty mask in a sample has a zero profile ("no profile")."""
+    from .phase import phase_analysis
+    profiles = []
+    for si in range(len(run.subfolders)):
+        for lv in range(run.num_comp):
+            line = np.asarray(run.lv_line_sub[lv][si], dtype=float)
+            profiles.append(line if np.all(np.isfinite(line)) else np.zeros_like(line))
+    pa = _quiet(phase_analysis, output_dir=os.path.join(os.path.dirname(run.run_dir), "phase_of_run"))
+    _quiet(pa.phase_matching_initialization, str_path=[os.path.join(cif_dir, n + ".cif") for n in candidates],
+           target_structures=list(candidates), profile=np.array(profiles), num_comp=run.num_comp,
+           num_sub=len(run.subfolders), crop_q=[0.15, Q_RANGE[1]], profile_step=STEP,
+           sample_names=list(run.subfolders), fit_id=run.fit_id)
+    _quiet(pa.MMAD_matching, profile_step_list=None, profile_step_sig_figs=[3], profile_prominence=1e-6, max_num_peaks=3,
+           xrd_step_list=[0.0005], xrd_broadening_list=[0.006], xrd_prominence_list=[0.005], num_good_match=2)
+    _quiet(pa.best_match_frequency)
+    _quiet(pa.label_with_margins, ring_width=PLANTED_RING_WIDTH)
+    return pa
 
 
 def _scan_labels(run, maps):
@@ -479,17 +582,21 @@ def run_guarantees(out_dir):
     add("A look-alike within the scale bound leaves the label undecided", "percentile", True,
         _status(not wrong), ("as expected" if not wrong else "wrong: " + ", ".join(wrong)) + "; " + "; ".join(parts),
         "decision 3 (how a phase label is decided)",
-        "each structure is scaled by its own q factor within 5% before the look-alike check. A_big (a cell twice "
+        "each structure is scaled by its own q factor within 5% before the first-place test and the look-alike "
+        "check. A_big (a cell twice "
         "A's; its rings include all of A's) and A_2pct (a cell 2% larger, A's rings at a factor 1.02) should leave "
         "the A components undecided; A_10pct (a cell 10% larger, outside the bound) should not. Only the A "
         "components are scored; the B components (2 significant peaks) are listed as they come")
 
-    # a CIF whose cell is 3% larger than the data's is reported with its q factor
-    wrong, parts, factors = [], [], []
+    # a CIF whose cell is 3% larger than the data's is reported with its q factor, and still gets its label
+    wrong, parts, factors, unlabeled = [], [], [], []
+    expect_offset = {"A": "A_offset", "B": "B", "none": "no crystalline phase"}
     for si, sub in enumerate(r1.subfolders):
         for lv, r in sorted(_margin_labels(r1, cif_dir, si, candidates=("A_offset", "B")).items()):
             qf = r["q_factor"] if isinstance(r["q_factor"], str) and r["q_factor"] else "-"
             parts.append("%s LV%d (%s): %s, q factor %s" % (sub, lv + 1, phases1[lv], r["label"], qf))
+            if r["label"] != expect_offset[phases1[lv]]:
+                unlabeled.append("%s LV%d (%s): %s" % (sub, lv + 1, phases1[lv], r["label"]))
             if phases1[lv] != "A":
                 continue
             found = [float(v.split()[1]) for v in qf.split("; ") if v.startswith("A_offset ")]
@@ -501,8 +608,14 @@ def run_guarantees(out_dir):
             ", ".join("%.3f" % f for f in factors) or "not reported", 1 + LATTICE_OFFSET) +
         ("" if not wrong else "; wrong: " + ", ".join(wrong)) + "; " + "; ".join(parts),
         "decision 3 (how a phase label is decided)",
-        "candidates A_offset (A's CIF with the cell 3% larger) and B; the factor is reported, not used to choose, "
-        "so the label itself is listed as it comes")
+        "candidates A_offset (A's CIF with the cell 3% larger) and B; the factor is fitted to the significant peaks "
+        "within 5%")
+    add("A CIF a few percent off the data still gets its label", "percentile", True, _status(not unlabeled),
+        ("A components A_offset, B components B, the diffuse one no crystalline phase" if not unlabeled else
+         "wrong: " + "; ".join(unlabeled)), "decision 3 (how a phase label is decided)",
+        "candidates A_offset (A's CIF with the cell 3% larger) and B; each structure takes its own q factor within 5% "
+        "in the first-place test (scaled_first_place). Without it (the thirteenth batch) the A components were "
+        "undecided between A_offset and B")
 
     # a component whose peaks are orders of one reflection is flagged
     fam = _family_labels(out_dir, cif_dir)
@@ -513,6 +626,46 @@ def run_guarantees(out_dir):
         "; ".join("%s: %s (%s)" % (n, f or "not flagged", lab) for n, f, lab in zip(names, flags, fam["label"])),
         "-", "planted profiles matched against A and B: B's (100) ring at %s 1/Å with its second and third orders "
         "only, and the whole A and B patterns, each on the diffuse hump with noise" % ", ".join("%g" % g for g in FAMILY))
+
+    # the synthesis: each component's orientations come from its own areas
+    cells = _synthesis_orientations(cif_dir)
+    want = {(SYNTHESIS_SCANS[0], "LV1"): "⟨001⟩ 75%", (SYNTHESIS_SCANS[1], "LV1"): "⟨001⟩ 100%",
+            (SYNTHESIS_SCANS[0], "LV2"): "⟨111⟩ 100%", (SYNTHESIS_SCANS[1], "LV2"): "⟨111⟩ 100%"}
+    want_whole = {(SYNTHESIS_SCANS[0], "LV1"): "⟨001⟩ 100%", (SYNTHESIS_SCANS[0], "LV2"): "⟨111⟩ 100%"}
+    ok = all(cells["per-area"][k][0].startswith(v) for k, v in want.items()) and \
+        all(cells["whole-scan"][k][0].startswith(v) for k, v in want_whole.items()) and \
+        cells["whole-scan"][(SYNTHESIS_SCANS[1], "LV1")][0] == "N/A"
+    add("Each component's orientation comes from its own areas", "-", None, _status(ok),
+        "per-area: " + "; ".join("%s %s %s from %s" % (sc[-1], lv, c, f) for (sc, lv), (c, f) in sorted(cells["per-area"].items()))
+        + " | whole-scan, scan 1: " + "; ".join("%s %s" % (lv, c) for (sc, lv), (c, _) in sorted(cells["whole-scan"].items())
+                                                if sc == SYNTHESIS_SCANS[0])
+        + " | the whole scan, every pixel (what each component got before): " + cells["whole scan, every pixel"],
+        "-", "two components of one sample, both labeled A, in two 4 x 4 scans. Per-area ACOM: LV1's areas along "
+        "<001> (300 and 200 px) and one along <011> (100 px, scan 1); LV2's along <111>. Whole-scan ACOM of scan 1: "
+        "left half <001> (LV1's mask), right half <111> (LV2's); scan 2 has no whole-scan result")
+
+    # the synthesis refuses an NMF run and phase labels from different fits
+    pa_same, pa_other = _phase_of_run(r1, cif_dir), _phase_of_run(r5, cif_dir)
+    from .synthesis import synthesis_table
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        t_same, _ = synthesis_table(r1, pa_same, None)
+        try:
+            synthesis_table(r1, pa_other, None)
+            refused, message = False, "joined"
+        except ValueError as err:
+            refused, message = True, str(err)
+        t_mixed, info_mixed = synthesis_table(r1, pa_other, None, allow_mixed=True, reason="planted test")
+    names = refused and r1.fit_id in message and r5.fit_id in message
+    per_scan = r1.scan_table.set_index(["scan", "component"])["fraction"]
+    area_diff = max(abs(float(r["Area %"]) - 100 * per_scan[(r["Scan"], r["Component"])]) for _, r in t_same.iterrows())
+    # the area column is printed to 0.1 points, so it may differ from the table by half of that
+    holds = names and area_diff <= 0.0501 and info_mixed["fit"]["mixed"] and len(t_mixed) == len(t_same)
+    add("The synthesis refuses inputs from different fits", "percentile", True, _status(holds),
+        "labels from fit %s (x and c) beside the run of fit %s (x and y): refused, naming both: %s; the same fit: %d rows, "
+        "area column up to %.3f points from the per-scan table; allow_mixed with a reason: joined and marked mixed: %s"
+        % (r5.fit_id, r1.fit_id, names, len(t_same), area_diff, info_mixed["fit"]["mixed"]),
+        "-", "the NMF run of x and y; labels with margins from its own profiles and from the fit of x and c")
 
     # the instrument's ring width is read from a planted Au scan
     au_json = synthetic.write_au_scan(os.path.join(out_dir, "data_au"), "20260101_000000", 0.008, AU_RING_WIDTH)

@@ -164,7 +164,7 @@ def check_synthesis_label_column(tmp):
     rpa = SimpleNamespace(subfolders=["a"], loaded_data_path=[["/x/20250101_000001_azimuthal_var.hspy"]],
                           radial_var_split=[[None]], num_comp=1, thresh_coeff_split=[[[np.ones((2, 2))]]])
     pa = SimpleNamespace(match_results=[[None]], frequency_winners={"SI1": {"LV1": "A"}})
-    report = comprehensive_scientific_synthesis(rpa, pa, None)
+    report = comprehensive_scientific_synthesis(rpa, pa, None, label_rule="today", save=False)
     assert "| Label From |" in report and "| A | Frequency rule |" in report, report
 
 

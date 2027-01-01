@@ -213,6 +213,32 @@ def run_acom(patterns, q_pixel_size, crystals, beam_energy_kv, layout="list", r_
             "disks_per_pattern": disks, "origin_measured": (qx0, qy0), "settings": settings}
 
 
+def area_result_entries(name, signal, result):
+    """The entries one per-area dataset adds to ACOM_result.pkl, keyed <name>_...: the orientation maps and
+    images, the run settings, each pattern's pixel count (_num_pixel, the area weights), where each pattern
+    came from (_source: scan, the file's position in its subfolder and the area's position in that file's
+    area list) and the NMF fit that made the patterns (_fit_id; None for patterns saved before fit IDs).
+    signal: the per-area patterns as saved by the radial notebook (<run>_2D_DP_sub_index_<i>_LV<j>_clustering);
+    result: run_acom's output on them. The synthesis uses the sources to give each component its own areas'
+    orientations, and the fit ID to refuse patterns from another fit."""
+    md = signal.metadata
+
+    def item(key):
+        return md.get_item("Signal." + key) if md.has_item("Signal." + key) else None
+
+    entries = {name + "_orientation_maps": result["orientation_maps"],
+               name + "_image_orientation": result["image_orientations"],
+               name + "_settings": result["settings"],
+               name + "_fit_id": None if item("fit_id") is None else str(item("fit_id"))}
+    if item("num_pixel") is not None:
+        entries[name + "_num_pixel"] = np.asarray(item("num_pixel"))
+    if item("source_scan") is not None:
+        entries[name + "_source"] = dict(scan=str(item("source_scan")).split(","),
+                                         file_index=np.asarray(item("source_file_index")),
+                                         area=np.asarray(item("source_area")))
+    return entries
+
+
 def screen_disk_threshold(patterns, q_pixel_size, crystals, beam_energy_kv, values, **acom_kwargs):
     """For each candidate relative threshold: mean disks per pattern, the share of patterns indexed
     (correlation above 0) and the mean correlation, for every planned crystal. One row per value and crystal."""

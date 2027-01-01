@@ -94,6 +94,10 @@ def check_scorecard(tmp):
     assert status[("Planted phases get their labels", "percentile", "rescaled 0-1")] == "holds"
     assert status[("A look-alike within the scale bound leaves the label undecided", "percentile", "rescaled 0-1")] == "holds"
     assert status[("A planted lattice offset is reported", "percentile", "rescaled 0-1")] == "holds"
+    assert status[("A CIF a few percent off the data still gets its label", "percentile", "rescaled 0-1")] == "holds"
+    # the synthesis: each component's own orientations, one fit
+    assert status[("Each component's orientation comes from its own areas", "-", "-")] == "holds"
+    assert status[("The synthesis refuses inputs from different fits", "percentile", "rescaled 0-1")] == "holds"
     assert status[("One reflection family is flagged", "-", "-")] == "holds"
     assert status[("The instrument's ring width is read from the Au scan", "-", "-")] == "holds"
     assert set(status.values()) <= {"holds", "known failure", "skipped"}, status

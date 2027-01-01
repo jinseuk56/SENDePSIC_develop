@@ -10,6 +10,9 @@ The rule (label_component), for one component profile and a set of candidate str
 (b) Uncertainty: the best structure must stay first when every peak moves within its position
     uncertainty and the q-axis is stretched within the calibration uncertainty (checked on a grid of
     shifts that includes the points where a peak meets a reflection).
+    Since the fourteenth batch (the default with the measured broadening), each structure first takes its
+    own best q factor within the scale bound (scale_to_peaks), as in the look-alike check below, so a CIF
+    a few percent off the data does not lose to an unrelated structure.
 (c) Every setting: it must come first under every screened matching setting, not only most of them.
 A component failing (b) or (c) is "undecided between X and Y", naming every structure that can come
 first. Then the look-alike check:
@@ -35,11 +38,12 @@ What the rule matches (the defaults since the thirteenth batch):
   median full width at half height of its significant peaks, as a Gaussian sigma), instead of under each
   screened broadening. The broadening decides which reflections merge; the measured width says which merge
   in the data.
-Reported beside the label, not used to choose it:
+Reported beside the label:
 - the q factor (fit_q_factor): how far the data's rings sit from a structure's simulated rings, as the
   factor f (data q = f x CIF q) that best fits the significant peaks within a declared bound. Real
   crystals need not match an ideal CIF (strain, composition, temperature, calibration), so a few percent is
-  expected. The factor is not used to choose because, left free, large cells index nearly every peak.
+  expected. The factor is bounded because, left free, large cells index nearly every peak; within the
+  bound it is used in (b) and (d) since the fourteenth batch (the thirteenth batch reported it only).
 - reflection_family: whether the significant peaks are orders of one reflection (q in ratios 1:2:3).
   Such a label rests on one spacing, which many structures share.
 """
@@ -234,6 +238,19 @@ def scaled_pair(peaks, x_refl, y_refl, bound):
         f = 1.0 if not np.isfinite(f) else f
         out.append((refl * f, f))
     return out[0][0], out[1][0], out[0][1], out[1][1]
+
+
+def scale_to_peaks(peaks, reflections, bound):
+    """Each structure's reflections scaled by its own best q factor within 1 +- bound (fit_q_factor, from one
+    peak on), for the first-place test. reflections: {structure: array of q}. Returns ({structure: scaled q},
+    {structure: factor}); a structure without reflections, or bound 0, keeps factor 1."""
+    scaled, factors = {}, {}
+    for name, refl in reflections.items():
+        refl = np.asarray(refl, dtype=float)
+        f = fit_q_factor(peaks, refl, bound, min_peaks=1)[0] if bound > 0 else 1.0
+        f = 1.0 if not np.isfinite(f) else float(f)
+        scaled[name], factors[name] = refl * f, f
+    return scaled, factors
 
 
 def own_reflections(x_refl, y_refl, tolerance):
