@@ -374,6 +374,109 @@ class phase_analysis:
         
         self.match_results = results
 
+        # the full score table of every parameter set, not only the winners
+        tables = []
+        for i, result_sub in enumerate(results):
+            for r_idx, (params, good, df) in enumerate(result_sub):
+                d = df.copy()
+                d.insert(0, "Parameter Set", r_idx + 1)
+                d["Profile Step"], d["XRD Step"], d["Broadening"], d["XRD Prominence"] = params
+                tables.append(d)
+        self.score_table = pd.concat(tables, ignore_index=True) if tables else pd.DataFrame()
+        if getattr(self, "run_dir", None):
+            self.score_table.to_csv(self.run_path("mmad_scores.csv"), index=False)
+            if getattr(self, "_record_depth", 1) <= 1:
+                self.run_record.resolve(score_table="mmad_scores.csv", score_rows=len(self.score_table))
+
+    def lookalike_report(self, pairs=None, tolerance=None, broadening=None, xrd_step=None, xrd_prominence=None,
+                         profile_prominence=0.01, max_profile_peaks=12, min_intensity=0.05):
+        """For each pair of candidate structures, the simulated reflections inside the crop that have no
+        partner in the other structure within `tolerance` (default one profile bin), and for each
+        component whether its profile has a peak there. Labels are not changed: this shows on which
+        reflections a choice between look-alike structures can rest.
+
+        broadening, xrd_step, xrd_prominence: default to the sharpest broadening and finest step used
+        in MMAD_matching. min_intensity: reflections weaker than this fraction of the strongest in the
+        crop are left out. Saved as lookalike_reflections.csv in the run folder."""
+        import io, contextlib
+        ms = getattr(self, "matching_settings", {})
+        step = getattr(self, "profile_step", None) or (ms.get("profile_step_list") or [None])[0]
+        if step is None:
+            raise ValueError("No profile step: pass profile_step to phase_matching_initialization or run MMAD_matching first.")
+        tolerance = tolerance if tolerance is not None else step
+        broadening = broadening if broadening is not None else min(ms.get("xrd_broadening_list", [0.01]))
+        xrd_step = xrd_step if xrd_step is not None else min(ms.get("xrd_step_list", [0.0001]))
+        xrd_prominence = xrd_prominence if xrd_prominence is not None else (ms.get("xrd_prominence_list") or [0.005])[0]
+        q_lo, q_hi = self.crop[0] * step, (self.crop[1] - 1) * step
+        k_xrd = np.arange(q_lo, q_hi + xrd_step, xrd_step)
+        structures = {}
+        with contextlib.redirect_stdout(io.StringIO()):
+            for adr in self.str_path:
+                name, curve, peaks = simul_xrd_peak(adr, k_xrd, broadening, xrd_prominence)
+                if self.target_structures and name not in self.target_structures:
+                    continue
+                peaks = np.asarray(peaks, dtype=float)
+                intensity = np.interp(peaks, k_xrd, curve) if len(peaks) else np.array([])
+                if len(peaks):
+                    keep = intensity >= min_intensity * intensity.max()
+                    structures[name] = (peaks[keep], intensity[keep] / intensity.max())
+                else:
+                    structures[name] = (peaks, intensity)
+            comp_peaks = {}
+            k = 0
+            for i in range(self.num_sub):
+                for lv in range(self.num_comp):
+                    comp_peaks["SI%d LV%d" % (i + 1, lv + 1)] = np.asarray(
+                        profile_peak(self.profile[k + lv], step, self.crop, profile_prominence, max_profile_peaks))
+                k += self.num_comp
+        names = list(structures)
+        if pairs is None:
+            pairs = [(a, b) for n, a in enumerate(names) for b in names[n + 1:]]
+        rows = []
+        for a, b in pairs:
+            for only, other in ((a, b), (b, a)):
+                p1, i1 = structures[only]
+                p2, _ = structures[other]
+                for q, inten in zip(p1, i1):
+                    if len(p2) and np.min(np.abs(p2 - q)) <= tolerance:
+                        continue
+                    row = {"pair": "%s / %s" % (a, b), "only_in": only, "reflection_q": round(float(q), 4),
+                           "relative_intensity": round(float(inten), 3)}
+                    for comp, peaks in comp_peaks.items():
+                        row[comp] = bool(len(peaks) and np.min(np.abs(peaks - q)) <= tolerance)
+                    rows.append(row)
+        table = pd.DataFrame(rows)
+        self.lookalike = table
+        self.lookalike_settings = {"tolerance": tolerance, "broadening": broadening, "xrd_step": xrd_step,
+                                   "xrd_prominence": xrd_prominence, "profile_prominence": profile_prominence,
+                                   "max_profile_peaks": max_profile_peaks, "min_intensity": min_intensity,
+                                   "q_range": [q_lo, q_hi], "pairs": [list(p) for p in pairs]}
+        if getattr(self, "run_dir", None):
+            table.to_csv(self.run_path("lookalike_reflections.csv"), index=False)
+            self.run_record.resolve(lookalike_table="lookalike_reflections.csv", **self.lookalike_settings)
+        return table
+
+    def lookalike_summary(self, labels=None):
+        """Per component and its label: for each other candidate, how many reflections found only in the
+        label's structure (against that candidate) the component shows. labels: {"SI1 LV1": structure};
+        default: the Frequency winners."""
+        if not hasattr(self, "lookalike"):
+            raise ValueError("Run lookalike_report first.")
+        if labels is None:
+            labels = {"%s %s" % (si, lv): w for si, lvs in getattr(self, "frequency_winners", {}).items() for lv, w in lvs.items()}
+        rows = []
+        for comp, label in labels.items():
+            if comp not in self.lookalike.columns:
+                continue
+            mine = self.lookalike[self.lookalike["only_in"] == label]
+            for pair, g in mine.groupby("pair"):
+                other = [x for x in pair.split(" / ") if x != label]
+                seen = g[g[comp]]
+                rows.append({"component": comp, "label": label, "against": other[0] if other else "",
+                             "reflections_only_in_label": len(g), "seen": len(seen),
+                             "seen_q": ", ".join("%.3f" % q for q in seen["reflection_q"])})
+        return pd.DataFrame(rows)
+
     def best_match_diff(self):
         """Diff rule: the parameter set with the largest mean gap between the scores of each
         component's ranked structures. One set is chosen for the whole comparison, from the
@@ -1153,6 +1256,21 @@ class phase_analysis:
             report.append("*MMAD phase matching has not been executed yet.*")
             report.append("")
 
+        if getattr(self, "lookalike", None) is not None and len(self.lookalike):
+            report.append("## Look-alike Check")
+            st = self.lookalike_settings
+            report.append(f"Reflections inside {st['q_range'][0]:.3f}–{st['q_range'][1]:.3f} 1/Å that one structure of a pair has and "
+                          f"the other lacks (no partner within {st['tolerance']:.4f} 1/Å), and whether each component's profile "
+                          "shows them. Labels are not changed. The full table is lookalike_reflections.csv.")
+            summary = self.lookalike_summary()
+            if len(summary):
+                headers = ["Component", "Label (Frequency)", "Against", "Reflections Only in Label", "Seen", "Seen at (1/Å)"]
+                lines_ = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
+                for _, r in summary.iterrows():
+                    lines_.append(f"| {r['component']} | {r['label']} | {r['against']} | {r['reflections_only_in_label']} | {r['seen']} | {r['seen_q'] or '-'} |")
+                report.append("\n".join(lines_))
+            report.append("")
+
         if hasattr(self, 'mean_areas') and self.mean_areas is not None:
             report.append("## 4. Cluster Size and Area Analysis")
             label_list = np.unique(self.df_summary['LV'].values)
@@ -1263,5 +1381,5 @@ class phase_analysis:
 
 # Steps whose settings go into the run record.
 for _name in ("phase_matching_initialization", "MMAD_matching", "best_match_diff", "best_match_frequency",
-              "best_match_median", "neighbor_phase_initialization", "closest_neighbor_analysis"):
+              "best_match_median", "neighbor_phase_initialization", "closest_neighbor_analysis", "lookalike_report"):
     setattr(phase_analysis, _name, recorded(getattr(phase_analysis, _name)))

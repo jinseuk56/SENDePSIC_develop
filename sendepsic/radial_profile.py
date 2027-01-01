@@ -49,11 +49,14 @@ class radial_profile_analysis():
     def __init__(self, base_dir, subfolders, profile_length, num_load, final_dir=None,
                  include_key=None, exclude_key=None, simult_edx=False, rebin_256=False, roll_axis=True, 
                  verbose=True, zernike=False, use_gpu=False, boundary_method="custom", fill_method="shapely", concave_ratio=0.2,
-                 selection_seed=None, q_step=None, output_dir=None):
+                 selection_seed=None, q_step=None, output_dir=None, edx_energy_axis=(-0.2, 0.01)):
         """q_step: the step (1/Å per channel) of the common q-grid used when the files' steps
         differ. None takes the coarsest step among the files.
         output_dir: the run's outputs and run record go into <output_dir>/<timestamp>/; None uses
-        the working folder."""
+        the working folder.
+        edx_energy_axis: (energy of channel 0 in keV, keV per channel) of the EDX spectra. The
+        exported EDX files carry no calibration, so this one recorded setting is used everywhere;
+        check_edx_energy compares it with known lines."""
         
         now = time.localtime()
         self.formatted = time.strftime("%Y%m%d_%H%M%S", now)
@@ -410,7 +413,9 @@ class radial_profile_analysis():
                 files.append({"subfolder": sub, "file": path, "mean_file": loaded_data_mean_path[i][j],
                               "edx_file": loaded_edx_path[i][j] if simult_edx else None,
                               "q_step": pixel_size_split[i][j], "scan_step": scan_step_split[i][j]})
+        self.edx_energy_axis = (float(edx_energy_axis[0]), float(edx_energy_axis[1]))
         self.run_record.set_inputs(base_dir=base_dir, subfolders=subfolders, final_dir=final_dir,
+                                   edx_energy_axis_keV=list(self.edx_energy_axis),
                                    profile_length_requested=requested_profile_length, profile_length_used=profile_length,
                                    num_load=num_load, include_key=include_key, exclude_key=exclude_key,
                                    selection_seed=selection_seed, q_step_declared=q_step, q_grid_step=self.q_grid_step,
@@ -857,8 +862,8 @@ class radial_profile_analysis():
         self.run_SI.make_input(min_val=0.0, max_normalize=max_normalize, rescale_0to1=rescale_0to1, seed=seed)
         self.nmf_seed = self.run_SI.seed
         print("NMF seed = %d (pass seed=%d to repeat this fit)" % (self.nmf_seed, self.nmf_seed))
-        if getattr(self, "run_record", None) is not None:
-            self.run_record.resolve(seed=self.nmf_seed)
+        if getattr(self, "run_record", None) is not None and getattr(self, "_record_depth", 1) <= 1:
+            self.run_record.resolve(seed=self.nmf_seed)   # only when this fit is a recorded step of its own
 
         # NMF - NMF decomposition and visualization
         self.run_SI.ini_DR(method="nmf", num_comp=num_comp, result_visual=verbose, intensity_range=coeff_map_type, tolerance=tolerance)
@@ -2988,7 +2993,17 @@ class radial_profile_analysis():
         return sp_tot
 
 
-    def sum_edx(self, edx_from, edx_to, offset=0.0, edx_scale=0.01, total_edx=False, visual=True, visual_title=True, title_font_size=10, axis_off=True, save_figure=False):
+    def sum_edx(self, edx_from, edx_to, offset=None, edx_scale=None, total_edx=False, visual=True, visual_title=True, title_font_size=10, axis_off=True, save_figure=False):
+        """offset and edx_scale default to the run's edx_energy_axis (energy = channel x scale - offset);
+        passing other values gives a warning, since one run should use one energy axis."""
+        axis_offset, axis_scale = -self.edx_energy_axis[0], self.edx_energy_axis[1]
+        if offset is None:
+            offset = axis_offset
+        if edx_scale is None:
+            edx_scale = axis_scale
+        if not (np.isclose(offset, axis_offset) and np.isclose(edx_scale, axis_scale)):
+            warnings.warn("sum_edx is called with offset %g keV and %g keV per channel, but the run's EDX energy axis is "
+                          "offset %g keV and %g keV per channel." % (offset, edx_scale, axis_offset, axis_scale))
         if self.global_save:
             save_figure = True
 
@@ -3004,7 +3019,7 @@ class radial_profile_analysis():
 
         self.edx_range_flag = True
         self.edx_dim = self.edx_split[0][0].data.shape[2]
-        self.edx_range = np.linspace(0.0, self.edx_dim*edx_scale, self.edx_dim)
+        self.edx_range = np.arange(self.edx_dim)*edx_scale   # was linspace, which stretched the axis by dim/(dim-1)
         self.edx_offset = offset
 
         self.edx_from = edx_from
@@ -3719,6 +3734,148 @@ class radial_profile_analysis():
             else:
                 plt.show()
 
+    def check_edx_energy(self, lines=None, window_keV=0.15, tolerance_keV=0.03):
+        """Compare the EDX energy axis with known lines on summed spectra: each scan's, each subfolder's
+        (all its scans) and all loaded scans together. Single EDX maps often hold too few counts to show
+        the lines; the summed rows are the check that counts. For each line the strongest channel within
+        window_keV of its energy is refined by a parabola; a line counts as found when it stands above the
+        window's median by five times its counting noise. A found line further than tolerance_keV from its
+        energy gives a warning. Returns a DataFrame, also saved."""
+        if not self.simult_edx:
+            raise ValueError("EDX data are not loaded. Create radial_profile_analysis with simult_edx=True.")
+        lines = lines or {"Br La": 1.4804, "Pb Ma": 2.3423, "I La": 3.9377}
+        zero, step = self.edx_energy_axis
+        rows = []
+        spectra = []   # (sample, scan label, summed spectrum)
+        total = None
+        for i, sub in enumerate(self.subfolders):
+            sub_sum = None
+            for j, path in enumerate(self.loaded_edx_path[i]):
+                spectrum = np.asarray(self.edx_split[i][j].data, dtype=float).reshape(-1, self.edx_split[i][j].data.shape[-1]).sum(axis=0)
+                spectra.append((sub, os.path.basename(path), spectrum))
+                sub_sum = spectrum.copy() if sub_sum is None else sub_sum + spectrum
+            spectra.append((sub, "all scans of %s" % sub, sub_sum))
+            total = sub_sum.copy() if total is None else total + sub_sum
+        if len(self.subfolders) > 1:
+            spectra.append(("all", "all loaded scans", total))
+        for sub, label, spectrum in spectra:
+            energy = zero + np.arange(len(spectrum)) * step
+            for name, e0 in lines.items():
+                row = dict(sample=sub, scan=label, total_counts=float(spectrum.sum()), line=name, expected_keV=e0,
+                           found=False, measured_keV=np.nan, shift_keV=np.nan)
+                sel = np.where(np.abs(energy - e0) <= window_keV)[0]
+                if len(sel) >= 3:
+                    k = sel[np.argmax(spectrum[sel])]
+                    base = np.median(spectrum[sel])
+                    if spectrum[k] - base > 5 * np.sqrt(max(base, 1.0)):
+                        measured = energy[k]
+                        if 0 < k < len(spectrum) - 1:
+                            y0, y1, y2 = spectrum[k - 1], spectrum[k], spectrum[k + 1]
+                            denom = y0 - 2 * y1 + y2
+                            if denom != 0:
+                                measured = energy[k] + 0.5 * (y0 - y2) / denom * step
+                        row.update(found=True, measured_keV=float(measured), shift_keV=float(measured - e0))
+                rows.append(row)
+        table = pd.DataFrame(rows)
+        shifted = table[table["found"] & (table["shift_keV"].abs() > tolerance_keV)]
+        if len(shifted):
+            warnings.warn("EDX lines sit away from the run's energy axis (offset %g keV, %g keV per channel):\n%s"
+                          % (zero, step, shifted[["scan", "line", "expected_keV", "measured_keV", "shift_keV"]].to_string(index=False)))
+        self.edx_energy_check = table
+        table.to_csv(self.run_path("edx_energy_check.csv"), index=False)
+        if getattr(self, "run_record", None) is not None:
+            self.run_record.resolve(edx_energy_check="edx_energy_check.csv", lines_shifted=int(len(shifted)))
+        return table
+
+
+    def per_scan_table(self, n_boot=2000, boot_seed=0, save=True):
+        """One row per scan and component from the current masks: mask pixels, scan pixels, fraction of the
+        scan, mean coefficient over the scan and inside the mask. Per sample (subfolder) and component: the
+        mean fraction over its scans, the scan-to-scan SD and a bootstrap 95% interval of the mean (scans
+        resampled with replacement, seed boot_seed). Saved as CSV in the run folder."""
+        if not hasattr(self, "thresh_coeff_split"):
+            raise ValueError("No masks yet: run NMF_comparison first.")
+        rows = []
+        for lv in range(self.num_comp):
+            for i, sub in enumerate(self.subfolders):
+                for j, path in enumerate(self.loaded_data_path[i]):
+                    mask = np.asarray(self.thresh_coeff_split[lv][i][j]) > 0
+                    coeff = np.asarray(self.coeff_split[lv][i][j], dtype=float)
+                    rows.append(dict(sample=sub, scan=os.path.basename(path)[:15], component="LV%d" % (lv + 1),
+                                     mask_pixels=int(mask.sum()), scan_pixels=int(mask.size),
+                                     fraction=float(mask.sum() / mask.size), mean_coefficient=float(coeff.mean()),
+                                     mean_coefficient_in_mask=float(coeff[mask].mean()) if mask.any() else np.nan))
+        table = pd.DataFrame(rows)
+        rng = np.random.default_rng(boot_seed)
+        summary = []
+        for (sub, comp), g in table.groupby(["sample", "component"], sort=False):
+            f = g["fraction"].to_numpy()
+            boots = rng.choice(f, size=(n_boot, len(f)), replace=True).mean(axis=1)
+            summary.append(dict(sample=sub, component=comp, scans=len(f), mean_fraction=float(f.mean()),
+                                sd_between_scans=float(f.std(ddof=1)) if len(f) > 1 else np.nan,
+                                ci95_low=float(np.percentile(boots, 2.5)), ci95_high=float(np.percentile(boots, 97.5))))
+        summary = pd.DataFrame(summary)
+        self.scan_table, self.scan_summary = table, summary
+        self.scan_table_settings = {"mask_rule": "top %g%% of each component's coefficients, pooled over every loaded file"
+                                    % (100 - getattr(self, "percentile_threshold", np.nan)),
+                                    "n_boot": n_boot, "boot_seed": boot_seed}
+        if save:
+            table.to_csv(self.run_path("per_scan_table.csv"), index=False)
+            summary.to_csv(self.run_path("per_sample_summary.csv"), index=False)
+            if getattr(self, "run_record", None) is not None:
+                self.run_record.resolve(files=["per_scan_table.csv", "per_sample_summary.csv"], **self.scan_table_settings)
+        return table, summary
+
+
+    def component_sweep(self, num_comp_list=tuple(range(2, 15)), seeds=(0, 1, 2), plateau_thresholds=(0.005, 0.01, 0.02, 0.05),
+                        save=True, **nmf_kwargs):
+        """NMF reconstruction error for each component count and seed; each fit starts afresh from its seed.
+        The plateau rule: the count N after which one more component lowers the error by less than a
+        threshold fraction of it; listed for each threshold and seed. The NMF fit in use before the sweep
+        is restored afterwards. Saved (sweep and plateau table, and a figure) in the run folder."""
+        kept = {k: getattr(self, k) for k in ("run_SI", "num_comp", "nmf_seed", "NMF_profile_type", "nmf_params") if hasattr(self, k)}
+        nmf_kwargs.setdefault("verbose", False)
+        rows = []
+        try:
+            for seed in seeds:
+                for n in num_comp_list:
+                    self.NMF_decompose(n, seed=seed, **nmf_kwargs)
+                    rows.append(dict(seed=seed, num_comp=int(n), error=float(self.run_SI.DR.reconstruction_err_)))
+        finally:
+            for k, v in kept.items():
+                setattr(self, k, v)
+        sweep = pd.DataFrame(rows)
+        sweep["relative_drop_from_previous"] = sweep.groupby("seed")["error"].transform(lambda e: (e.shift(1) - e) / e.shift(1))
+        plateau = []
+        for t in plateau_thresholds:
+            row = {"threshold": t}
+            for seed, g in sweep.groupby("seed"):
+                g = g.sort_values("num_comp")
+                drops = g["relative_drop_from_previous"].to_numpy()
+                counts = g["num_comp"].to_numpy()
+                n_plateau = counts[-1]
+                for k in range(len(counts) - 1):
+                    if drops[k + 1] < t:
+                        n_plateau = counts[k]
+                        break
+                row["seed %s" % seed] = int(n_plateau)
+            plateau.append(row)
+        plateau = pd.DataFrame(plateau)
+        self.component_sweep_table, self.component_plateau = sweep, plateau
+        if save:
+            sweep.to_csv(self.run_path("component_sweep.csv"), index=False)
+            plateau.to_csv(self.run_path("component_plateau.csv"), index=False)
+            fig, ax = plt.subplots(figsize=(6, 4))
+            for seed, g in sweep.groupby("seed"):
+                ax.plot(g["num_comp"], g["error"], marker="o", label="seed %s" % seed)
+            ax.set_xlabel("Number of components"); ax.set_ylabel("Reconstruction error"); ax.legend()
+            fig.tight_layout(); fig.savefig(self.run_path("component_sweep.png"), dpi=100); plt.close(fig)
+            if getattr(self, "run_record", None) is not None:
+                self.run_record.resolve(files=["component_sweep.csv", "component_plateau.csv", "component_sweep.png"],
+                                        plateau=plateau.to_dict(orient="records"))
+        return sweep, plateau
+
+
     def summary_report(self):
         """Generates a comprehensive Markdown report summarizing the data processing and analysis results."""
         report = []
@@ -3798,6 +3955,11 @@ class radial_profile_analysis():
             # Compute and show the area occupancy table
             if hasattr(self, 'thresh_coeff_split') and self.thresh_coeff_split:
                 report.append("### Phase Area Occupancy Ratios")
+                if getattr(self, "percentile_threshold", None) is not None:
+                    report.append(f"Each mask is the top {100 - self.percentile_threshold:g}% of its component's coefficients, pooled over "
+                                  f"every loaded file, so each column averages {100 - self.percentile_threshold:g}% over the files by "
+                                  "construction: the columns show how a component spreads between files, not how much of the "
+                                  "sample it covers.")
                 headers = ["Subfolder", "Sample Filename"]
                 for lv in range(self.num_comp):
                     headers.append(f"LV{lv+1} Area % (px)")
@@ -3839,6 +4001,31 @@ class radial_profile_analysis():
                 for lv, clustered_map in enumerate(self.clustered_lv):
                     num_clusters = int(np.max(clustered_map))
                     report.append(f"  - **LV{lv+1}**: {num_clusters} cluster(s) detected")
+            report.append("")
+
+        if getattr(self, 'scan_summary', None) is not None:
+            report.append("## Per-Sample Fractions with Scan-to-Scan Spread")
+            report.append(f"Mask rule: {self.scan_table_settings['mask_rule']}. Mean over each sample's scans, the SD between scans, "
+                          f"and a bootstrap 95% interval of the mean ({self.scan_table_settings['n_boot']} resamples). "
+                          "One row per scan: per_scan_table.csv in the run folder.")
+            headers = ["Sample", "Component", "Scans", "Mean Fraction", "SD Between Scans", "95% Interval"]
+            lines_ = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
+            for _, r in self.scan_summary.iterrows():
+                sd = "-" if not np.isfinite(r["sd_between_scans"]) else f"{100 * r['sd_between_scans']:.1f}%"
+                lines_.append(f"| {r['sample']} | {r['component']} | {int(r['scans'])} | {100 * r['mean_fraction']:.1f}% | {sd} | "
+                              f"{100 * r['ci95_low']:.1f}–{100 * r['ci95_high']:.1f}% |")
+            report.append("\n".join(lines_))
+            report.append("")
+
+        if getattr(self, 'component_plateau', None) is not None:
+            report.append("## Component Count: Plateau Rule")
+            report.append("The count after which one more component lowers the reconstruction error by less than the threshold "
+                          "fraction, per seed (component_sweep.csv has every error).")
+            cols = list(self.component_plateau.columns)
+            lines_ = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
+            for _, r in self.component_plateau.iterrows():
+                lines_.append("| " + " | ".join(str(r[c]) for c in cols) + " |")
+            report.append("\n".join(lines_))
             report.append("")
 
         if getattr(self, 'mask_num_pixel', None):
@@ -3895,6 +4082,6 @@ class radial_profile_analysis():
 for _name in ("basic_setup", "center_beam_alignment_check", "NMF_decompose", "NMF_comparison", "effective_small_area",
               "small_area_investigation", "single_phase_investigation", "scattering_range_of_interest", "variance_map",
               "high_variance_map", "Xcorrel", "NMF_summary_save", "NMF_summary_save_specific", "summary_save",
-              "summary_save_specific", "sum_edx"):
+              "summary_save_specific", "sum_edx", "check_edx_energy", "per_scan_table", "component_sweep"):
     if hasattr(radial_profile_analysis, _name):
         setattr(radial_profile_analysis, _name, recorded(getattr(radial_profile_analysis, _name)))
