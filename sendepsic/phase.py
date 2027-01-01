@@ -10,11 +10,12 @@ import py4DSTEM
 
 # Import shared helpers
 from .utils import (
-    profile_peak, simul_xrd_peak, mmad_score
+    profile_peak, simul_xrd_peak, cif_rings, mmad_score
 )
 from .runrecord import new_run_dir, RunRecord, recorded
 from .labels import (fit_peaks, first_place, own_reflections, is_lookalike, seen, label_text, cif_library_id,
-                     NO_PHASE, SIGNIFICANT)
+                     significant_peaks, measured_broadening, fit_q_factor, family_text, scaled_pair,
+                     NO_PHASE, NO_PEAK, SIGNIFICANT)
 from .reference import read_au_references, match_reference, au_ring_width
 
 
@@ -514,29 +515,54 @@ class phase_analysis:
 
     def label_with_margins(self, ring_width=None, au_reference=None, calibration_uncertainty=0.005,
                            position_error="fitted", width_factor=2.0, lookalike_tolerance=None, min_intensity=0.05,
-                           seen_prominence=0.01, max_seen_peaks=12, save=True):
-        """Labels that survive the measurement's own uncertainty (see sendepsic.labels for the rule), from
-        the settings MMAD_matching screened. Today's Diff, Frequency and Median rules are not changed.
+                           seen_prominence=0.01, max_seen_peaks=12, peaks="significant", broadening="measured",
+                           significance=SIGNIFICANT, max_peaks=12, scale_bound=0.05, family_tolerance=None, save=True):
+        """Labels that survive the measurement's own uncertainty (see sendepsic.labels for the rule). Today's
+        Diff, Frequency and Median rules are not changed.
 
+        peaks: "significant" (default): every peak standing `significance` (5) times the profile's noise above
+          its surroundings, up to max_peaks (12); a component with none is "no peak above the noise".
+          "matching": the peaks MMAD_matching used (its max_num_peaks most prominent, any height).
+        broadening: "measured" (default): each candidate is simulated once per profile step, broadened to the
+          component's own peak width (the median full width at half height of its significant peaks, as a
+          Gaussian sigma). "screened": under each broadening MMAD_matching screened, as its settings.
+          The screen stays for today's rules either way.
         ring_width: the instrument's ring width (1/Å, full width at half height). Or au_reference: the
           session's Au cross-grating folder or CL json(s); the Au scan whose step is closest to the profile
           step is measured (sendepsic.reference.au_ring_width). Neither: the "no crystalline phase" test
           is not applied, and the table says so.
-        width_factor: a component with no peak narrower than this many ring widths (counting only peaks
-          that stand five times the profile's noise above their surroundings) gets "no crystalline phase".
+        width_factor: a component with no significant peak narrower than this many ring widths gets
+          "no crystalline phase".
         calibration_uncertainty: how far (a fraction) the q-axis may be stretched; default 0.005, the Au
           tolerance; set it to the session's Au spread where known (the radial run's report gives it).
         position_error: "fitted" (each peak's error from the profile's noise), "half_bin", or a number (1/Å).
         lookalike_tolerance: how close two reflections must be to count as one (default one profile bin).
         min_intensity, seen_prominence, max_seen_peaks: the reflections the look-alike check uses (at least
-          this fraction of a structure's strongest in the crop) and the profile peaks that count as seen.
+          this fraction of a structure's strongest in the crop; with broadening="measured" the CIF's rings
+          themselves, unbroadened, otherwise the peaks simulated at the sharpest screened broadening) and, with
+          broadening="screened", the profile peaks that count as seen.
+        scale_bound: the q factor of each structure that can come first (data q = factor x CIF q) is fitted
+          to the significant peaks within 1 +- scale_bound and reported, not used to choose. Real crystals need
+          not match an ideal CIF, so a few percent is expected; so with broadening="measured" the look-alike
+          check lets each structure take its own factor within this bound, and a candidate that then explains
+          every significant peak about as well as the winner leaves the label undecided. The measured-width
+          simulation covers the crop widened by this bound, so reflections just outside the crop are seen.
+        family_tolerance: a component whose significant peaks are orders of one reflection, within each
+          peak's error plus this (default half a profile bin), is flagged in reflection_family.
         Saved as labels_with_margins.csv; returns the table."""
         import io, contextlib
         if not hasattr(self, "match_results"):
             raise ValueError("Run MMAD_matching first: the rule uses the settings it screened.")
+        if peaks not in ("significant", "matching"):
+            raise ValueError("peaks: 'significant' or 'matching'")
+        if broadening not in ("measured", "screened"):
+            raise ValueError("broadening: 'measured' or 'screened'")
+        if position_error not in ("fitted", "half_bin") and not isinstance(position_error, (int, float)):
+            raise ValueError("position_error: 'fitted', 'half_bin' or a number (1/Å)")
         ms = self.matching_settings
         step = getattr(self, "profile_step", None) or ms["profile_step_list"][0]
         tolerance = lookalike_tolerance if lookalike_tolerance is not None else step
+        fam_tol = family_tolerance if family_tolerance is not None else 0.5 * step
         au = None
         if ring_width is not None:
             width_source = "declared"
@@ -548,26 +574,61 @@ class phase_analysis:
         else:
             width_source = "not given: the no-crystalline-phase test is not applied"
         targets = list(self.target_structures)
-        settings = [tuple(r[0]) for r in self.match_results[0]]
-        if not getattr(self, "_simulated", None):
-            raise ValueError("No simulated reflections kept: run MMAD_matching again with this version.")
+        screened = [tuple(r[0]) for r in self.match_results[0]]
+        if broadening == "screened":
+            settings = screened
+            if not getattr(self, "_simulated", None):
+                raise ValueError("No simulated reflections kept: run MMAD_matching again with this version.")
+        else:
+            # one setting per profile step (with its XRD step) and XRD prominence; the broadening is measured
+            settings = list(dict.fromkeys((p, x, xp) for p, x, _, xp in screened))
+        cifs = {os.path.basename(adr).split('.')[0]: adr for adr in self.cif_files}
 
-        # the look-alike check's reflections: the sharpest broadening and finest step screened, at the file step
+        # the look-alike check's reflections, at least min_intensity of the structure's strongest in the crop.
+        # "measured": the CIF's rings themselves, unbroadened: whether Y has a ring at every peak must not rest on
+        # how Y's rings would merge, since that needs Y's other reflections present, and a component's missing
+        # reflections are expected (each holds a few reflection families). "screened": the peaks simulated at the
+        # sharpest broadening screened (the twelfth batch's check).
         q_lo, q_hi = self.crop[0] * step, (self.crop[1] - 1) * step
         sharp_br, fine_step = min(ms["xrd_broadening_list"]), min(ms["xrd_step_list"])
         k_xrd = np.arange(q_lo, q_hi + fine_step, fine_step)
         strong = {}
         with contextlib.redirect_stdout(io.StringIO()):
-            for adr in self.cif_files:
-                name, curve, peaks = simul_xrd_peak(adr, k_xrd, sharp_br, ms["xrd_prominence_list"][0])
-                peaks = np.asarray(peaks, dtype=float)
-                if len(peaks):
-                    inten = np.interp(peaks, k_xrd, curve)
-                    peaks = peaks[inten >= min_intensity * inten.max()]
-                strong[name] = peaks
+            for name, adr in cifs.items():
+                if broadening == "measured":
+                    pk, inten = cif_rings(adr, q_lo, q_hi)
+                else:
+                    _, curve, pk = simul_xrd_peak(adr, k_xrd, sharp_br, ms["xrd_prominence_list"][0])
+                    pk = np.asarray(pk, dtype=float)
+                    inten = np.interp(pk, k_xrd, curve) if len(pk) else np.array([])
+                if len(pk):
+                    pk = pk[inten >= min_intensity * inten.max()]
+                strong[name] = pk
 
-        if position_error not in ("fitted", "half_bin") and not isinstance(position_error, (int, float)):
-            raise ValueError("position_error: 'fitted', 'half_bin' or a number (1/Å)")
+        def at_width(p_step, xrd_step, sigma, xp):
+            """Each candidate's simulated peaks at the measured broadening, over the crop widened by scale_bound."""
+            lo = self.crop[0] * p_step / (1 + scale_bound)
+            hi = (self.crop[1] - 1) * p_step / (1 - scale_bound)
+            k = np.arange(lo, hi + xrd_step, xrd_step)
+            out = {}
+            with contextlib.redirect_stdout(io.StringIO()):
+                for name in targets:
+                    if name in cifs:
+                        out[name] = np.asarray(simul_xrd_peak(cifs[name], k, sigma, xp)[2], dtype=float)
+            return out
+
+        def chosen_peaks(line, p_step):
+            if peaks == "significant":
+                return significant_peaks(line, p_step, self.crop, ms["profile_prominence"], max_peaks, significance)
+            return fit_peaks(line, p_step, self.crop, ms["profile_prominence"], ms["max_num_peaks"])
+
+        def errors_of(fp, p_step):
+            if position_error == "fitted":
+                return fp["q_error"]
+            if position_error == "half_bin":
+                return np.full(len(fp["q"]), 0.5 * p_step)
+            return np.full(len(fp["q"]), float(position_error))
+
         rows = []
         for i in range(self.num_sub):
             for lv in range(self.num_comp):
@@ -576,31 +637,43 @@ class phase_analysis:
                 row = {"sample": "SI%d" % (i + 1), "sample_name": self.sample_names[i], "component": comp,
                        "fit_id": self.fit_id, "cif_library": self.cif_library_id,
                        "frequency_label": getattr(self, "frequency_winners", {}).get("SI%d" % (i + 1), {}).get(comp)}
-                nominal = fit_peaks(line, step, self.crop, ms["profile_prominence"], ms["max_num_peaks"])
-                if not len(nominal["q"]):
+                nominal = chosen_peaks(line, step)
+                sig_nominal = significant_peaks(line, step, self.crop, ms["profile_prominence"], max_peaks, significance)
+                if not len(fit_peaks(line, step, self.crop, ms["profile_prominence"], 1)["q"]):
                     row.update(status="no profile", label="-", candidates="", reason="no peak in the crop (empty profile)")
                     rows.append(row)
                     continue
-                possible, won, margins, nominal_sets, widened = set(), {}, [], [], False
-                for p_step, xrd_step, br, xp in settings:
-                    fp = fit_peaks(line, p_step, self.crop, ms["profile_prominence"], ms["max_num_peaks"])
-                    if position_error == "fitted":
-                        err = fp["q_error"]
-                    elif position_error == "half_bin":
-                        err = np.full(len(fp["q"]), 0.5 * p_step)
+                family = family_text(sig_nominal["q"], sig_nominal["q_error"], fam_tol)
+                row.update(significant_peaks=len(sig_nominal["q"]), reflection_family=family)
+                if not len(nominal["q"]) or (broadening == "measured" and not len(sig_nominal["q"])):
+                    row.update(status=NO_PEAK, label=NO_PEAK, candidates="",
+                               reason="no peak stands %g times the profile's noise above its surroundings" % significance)
+                    rows.append(row)
+                    continue
+                possible, won, margins, nominal_sets, widened, sigmas = set(), {}, [], [], False, []
+                for setting in settings:
+                    if broadening == "screened":
+                        p_step = setting[0]
+                        fp = chosen_peaks(line, p_step)
+                        names, _, peak_lists = self._simulated[setting]
+                        sims = {n: np.asarray(pk, dtype=float) for n, pk in zip(names, peak_lists) if n in targets}
                     else:
-                        err = np.full(len(fp["q"]), float(position_error))
-                    names, _, peak_lists = self._simulated[(p_step, xrd_step, br, xp)]
-                    sims = {n: np.asarray(pk, dtype=float) for n, pk in zip(names, peak_lists) if n in targets}
-                    poss, winners, margin = first_place(fp["q"], err, sims, calibration_uncertainty)
+                        p_step, xrd_step, xp = setting
+                        fp = chosen_peaks(line, p_step)
+                        sig = significant_peaks(line, p_step, self.crop, ms["profile_prominence"], max_peaks, significance)
+                        sigma = measured_broadening(sig["width"])
+                        sigmas.append(sigma)
+                        sims = at_width(p_step, xrd_step, sigma, xp)
+                    poss, winners, margin = first_place(fp["q"], errors_of(fp, p_step), sims, calibration_uncertainty)
                     possible |= poss
                     nominal_sets.append(frozenset(winners))
                     widened = widened or poss != winners
                     for w in winners:
                         won[w] = won.get(w, 0) + (1 if len(winners) == 1 else 0)
                     margins.append(margin)
-                real = nominal["significance"] >= SIGNIFICANT
-                sharpest = float(np.min(nominal["width"][real])) if real.any() else np.nan
+                basis = sig_nominal if peaks == "significant" else nominal
+                real = basis["significance"] >= significance
+                sharpest = float(np.min(basis["width"][real])) if real.any() else np.nan
                 crystalline = None if ring_width is None else bool(real.any() and sharpest < width_factor * ring_width)
                 lookalikes, own_seen, reason = [], {}, ""
                 # which part of the rule fails: (c) the winner is not the same single structure under every setting;
@@ -610,6 +683,7 @@ class phase_analysis:
                 fails_lookalike = False
                 if crystalline is False:
                     status, candidates = NO_PHASE, set()
+                    row["reflection_family"] = ""
                     reason = ("no peak above the noise is narrower than %g ring widths" % width_factor if real.any()
                               else "no peak stands above the profile's noise")
                 elif len(possible) == 1:
@@ -617,7 +691,19 @@ class phase_analysis:
                     seen_peaks = fit_peaks(line, step, self.crop, seen_prominence, max_seen_peaks)["q"]
                     blockers = []
                     for y in targets:
-                        if y == x or not is_lookalike(nominal["q"], strong.get(x, []), strong.get(y, []), tolerance):
+                        if y == x:
+                            continue
+                        if broadening == "measured":
+                            # the new rule: X and Y each at their own best q factor within the scale bound. A look-alike
+                            # explains every significant peak about as well as X, so no significant peak tells them
+                            # apart, and a noise-level bump near one of X's own reflections is no evidence (a large
+                            # cell has rings nearly everywhere): every look-alike leaves the label undecided.
+                            xs, ys, fx, fy = scaled_pair(nominal["q"], strong.get(x, []), strong.get(y, []), scale_bound)
+                            if is_lookalike(nominal["q"], xs, ys, tolerance):
+                                lookalikes.append("%s (q factor %.3f; %s %.3f)" % (y, fy, x, fx))
+                                blockers.append(y)
+                            continue
+                        if not is_lookalike(nominal["q"], strong.get(x, []), strong.get(y, []), tolerance):
                             continue
                         lookalikes.append(y)
                         own = own_reflections(strong.get(x, []), strong.get(y, []), tolerance)
@@ -627,7 +713,12 @@ class phase_analysis:
                     if blockers:
                         fails_lookalike = True
                         status, candidates = "undecided", {x} | set(blockers)
-                        reason = "look-alike: none of %s's own reflections against %s is seen" % (x, ", ".join(blockers))
+                        if broadening == "measured":
+                            reason = ("look-alike: %s explain%s every significant peak about as well as %s, each at its own "
+                                      "q factor within %g%%" % (", ".join(blockers), "s" if len(blockers) == 1 else "",
+                                                                 x, 100 * scale_bound))
+                        else:
+                            reason = "look-alike: none of %s's own reflections against %s is seen" % (x, ", ".join(blockers))
                     else:
                         status, candidates = "labeled", {x}
                         reason = "first under every setting and within the uncertainty"
@@ -640,6 +731,18 @@ class phase_analysis:
                     if fails_uncertainty:
                         parts.append("another structure can come first within the peak and calibration uncertainty")
                     reason = "; ".join(parts)
+                # the q factor of each structure that can come first, from the significant peaks at the file step
+                factors = []
+                if status != NO_PHASE and len(sig_nominal["q"]) >= 2:
+                    if broadening == "measured":
+                        ref_sims = at_width(step, fine_step, measured_broadening(sig_nominal["width"]),
+                                            ms["xrd_prominence_list"][0])
+                    else:
+                        ref_sims = at_width(step, fine_step, sharp_br, ms["xrd_prominence_list"][0])
+                    for name in sorted(possible):
+                        f, _, at_bound = fit_q_factor(sig_nominal["q"], ref_sims.get(name, []), scale_bound)
+                        if np.isfinite(f):
+                            factors.append("%s %.3f%s" % (name, f, " (at the bound)" if at_bound else ""))
                 finite = [m for m in margins if np.isfinite(m)]
                 row.update(status=status, label=label_text(status, candidates, next(iter(candidates)) if candidates else ""),
                            candidates=", ".join(sorted(candidates)), reason=reason, fails_settings=fails_settings,
@@ -647,6 +750,8 @@ class phase_analysis:
                            settings_won="; ".join("%s %d" % (n, c) for n, c in sorted(won.items(), key=lambda t: -t[1])),
                            settings=len(settings),
                            margin=float(min(finite)) if len(finite) == len(margins) and finite else np.nan,
+                           broadening=", ".join("%.4f" % s for s in sigmas) if sigmas else "screened",
+                           q_factor="; ".join(factors),
                            peaks_q=", ".join("%.4f" % q for q in nominal["q"]),
                            peaks_error=", ".join("%.4f" % e for e in nominal["q_error"]),
                            peaks_width=", ".join("%.4f" % w for w in nominal["width"]),
@@ -657,10 +762,13 @@ class phase_analysis:
                 rows.append(row)
         table = pd.DataFrame(rows)
         self.margin_labels = table
-        self.margin_settings = {"ring_width": ring_width, "ring_width_source": width_source, "width_factor": width_factor,
+        self.margin_settings = {"peaks": peaks, "broadening": broadening, "significance": significance,
+                                "max_peaks": max_peaks, "settings": len(settings),
+                                "ring_width": ring_width, "ring_width_source": width_source, "width_factor": width_factor,
                                 "calibration_uncertainty": calibration_uncertainty, "position_error": position_error,
                                 "lookalike_tolerance": tolerance, "min_intensity": min_intensity,
                                 "seen_prominence": seen_prominence, "max_seen_peaks": max_seen_peaks,
+                                "scale_bound": scale_bound, "family_tolerance": fam_tol,
                                 "au_rings": None if au is None else au["rings"], "cif_library": self.cif_library_id}
         if save and getattr(self, "run_dir", None):
             table.to_csv(self.run_path("labels_with_margins.csv"), index=False)
@@ -1506,21 +1614,40 @@ class phase_analysis:
             report.append("## Labels with Margins")
             width = ("%.4f 1/Å (%s)" % (st["ring_width"], st["ring_width_source"])) if st["ring_width"] is not None \
                 else st["ring_width_source"]
-            report.append(f"A label is given only when it survives the measurement's own uncertainty: the structure must come "
-                          f"first under every screened setting, with every peak moved within its position uncertainty "
-                          f"({st['position_error']}) and the q-axis stretched by up to {100 * st['calibration_uncertainty']:g}%; "
-                          f"a look-alike that explains every peak too blocks the label unless one of the label's own reflections "
-                          f"is seen. A component with no peak (standing five times its noise above its surroundings) "
-                          f"narrower than {st['width_factor']:g} ring widths is \"no crystalline phase\". Ring width: {width}. CIF library `{st['cif_library']}`. "
-                          f"Today's rules above are unchanged. Full table: labels_with_margins.csv.")
+            sig = st.get("significance", 5)
+            matched = (f"its significant peaks (each standing {sig:g} times the profile's noise above its surroundings, up to "
+                       f"{st.get('max_peaks', 12)}; a component with none is \"no peak above the noise\")"
+                       if st.get("peaks", "matching") == "significant" else "the peaks the matching used")
+            simulated = ("each candidate simulated once per profile step, broadened to the component's own peak width (the "
+                         "median width of its significant peaks; Broadening below, as a Gaussian sigma)"
+                         if st.get("broadening", "screened") == "measured" else "each candidate simulated under every screened broadening")
+            report.append(f"A label is given only when it survives the measurement's own uncertainty. The rule matches {matched} "
+                          f"against {simulated}. The structure must come first under every setting ({st.get('settings', '-')}), "
+                          f"with every peak moved within its position uncertainty ({st['position_error']}) and the q-axis "
+                          f"stretched by up to {100 * st['calibration_uncertainty']:g}%; a look-alike that explains every peak too "
+                          f"blocks the label unless one of the label's own reflections is seen. A component with no significant "
+                          f"peak narrower than {st['width_factor']:g} ring widths is \"no crystalline phase\". Ring width: {width}. "
+                          f"CIF library `{st['cif_library']}`. Today's rules above are unchanged. Full table: labels_with_margins.csv.")
+            if "scale_bound" in st:
+                report.append(f"q factor: how far the data's rings sit from each candidate's simulated rings (data q = factor x CIF q, "
+                              f"fitted to the significant peaks within {100 * st['scale_bound']:g}%). It is reported, not used "
+                              f"to choose: real crystals need not match an ideal CIF (strain, composition, temperature, "
+                              f"calibration), so a few percent is expected. Reflection family: the significant peaks are orders "
+                              f"of one reflection (or there is one peak), so the label rests on one spacing, which many "
+                              f"structures share.")
             report.append("- " + "; ".join("%s: %d" % (k, v) for k, v in counts.items()))
-            headers = ["Sample", "Component", "Label", "Frequency Label (Today)", "Margin (1/Å)", "Why"]
+            headers = ["Sample", "Component", "Label", "Frequency Label (Today)", "Margin (1/Å)", "Broadening (1/Å)",
+                       "q Factor", "Reflection Family", "Why"]
             lines_ = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
+
+            def cell(v):
+                return "-" if v is None or (isinstance(v, float) and not np.isfinite(v)) or v == "" else str(v)
             for _, r in t.iterrows():
                 m = r.get("margin")
                 margin = "-" if m is None or not np.isfinite(m) else "%.4f" % m
                 lines_.append(f"| {r['sample_name']} | {r['component']} | {r['label']} | {r.get('frequency_label') or '-'} | "
-                              f"{margin} | {r.get('reason', '')} |")
+                              f"{margin} | {cell(r.get('broadening'))} | {cell(r.get('q_factor'))} | "
+                              f"{cell(r.get('reflection_family'))} | {cell(r.get('reason'))} |")
             report.append("\n".join(lines_))
             report.append("")
             if getattr(self, "control_table", None) is not None:

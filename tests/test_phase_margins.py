@@ -180,16 +180,28 @@ def check_labels_on_planted_scans(tmp):
 
 def check_lookalikes_on_planted_scans(tmp):
     """A_big (its rings include all of A's) leaves the A components undecided; A_2pct (a cell 2% larger,
-    whose rings part from A's where the A profile shows rings) does not; half-bin errors are wider."""
+    whose rings part from A's where the A profile shows rings) does not; half-bin errors are wider.
+    That is the twelfth batch's mode (peaks="matching", broadening="screened": the matching's three peaks, all
+    below 0.45 1/Å, and A's own reflections seen). With the defaults each structure first takes its own q factor
+    within 5%, so A_2pct (A's rings at a factor 1.02) leaves A undecided, while A_10pct (outside the bound)
+    does not."""
     _, t, phases = _planted_phase(tmp, candidates=("A", "B", "A_big"), ring_width=guarantees.PLANTED_RING_WIDTH)
     a_rows = t[[phases[int(c[2:]) - 1] == "A" for c in t["component"]]]
     assert set(a_rows["label"]) == {"undecided between A and A_big"}, a_rows["label"].tolist()
     _, t, _ = _planted_phase(tmp, candidates=("A", "B", "A_2pct"), ring_width=guarantees.PLANTED_RING_WIDTH)
     a_rows = t[[phases[int(c[2:]) - 1] == "A" for c in t["component"]]]
+    assert set(a_rows["label"]) == {"undecided between A and A_2pct"}, a_rows[["label", "lookalikes"]]
+    assert all(v.startswith("A_2pct (q factor 1.020; A 1.000)") for v in a_rows["lookalikes"]), a_rows["lookalikes"]
+    _, t, _ = _planted_phase(tmp, candidates=("A", "B", "A_10pct"), ring_width=guarantees.PLANTED_RING_WIDTH)
+    a_rows = t[[phases[int(c[2:]) - 1] == "A" for c in t["component"]]]
+    assert set(a_rows["label"]) == {"A"} and not any(a_rows["lookalikes"]), a_rows[["label", "lookalikes"]]
+    _, t, _ = _planted_phase(tmp, candidates=("A", "B", "A_2pct"), ring_width=guarantees.PLANTED_RING_WIDTH,
+                             peaks="matching", broadening="screened")
+    a_rows = t[[phases[int(c[2:]) - 1] == "A" for c in t["component"]]]
     assert set(a_rows["label"]) == {"A"} and all("A_2pct" in v for v in a_rows["lookalikes"])
     assert all("0.559" in v or "0.500" in v for v in a_rows["own_reflections_seen"])
     _, t, _ = _planted_phase(tmp, candidates=("A", "B", "A_2pct"), ring_width=guarantees.PLANTED_RING_WIDTH,
-                             position_error="half_bin")
+                             position_error="half_bin", peaks="matching", broadening="screened")
     a_rows = t[[phases[int(c[2:]) - 1] == "A" for c in t["component"]]]
     assert set(a_rows["label"]) == {"undecided between A and A_2pct"}, a_rows["label"].tolist()
 

@@ -11,9 +11,12 @@ calibration guarantee runs on a sample with one scan 2% off its Au cross-grating
 guarantees check that every output names its fit, that runs from different fits are not combined, that a
 planted difference between samples is found (and none where none is planted; x2 repeats x's fractions with
 fresh layouts and noise), and how far adding a sample to the fit moves the others' fractions. The phase-label
-guarantees use the labels with margins (sendepsic.labels): planted phases get their labels, the diffuse
-component and the control get none they should not, a look-alike blocks a label only when the label's own
-reflections are not seen, and the instrument's ring width is read correctly from a planted Au scan.
+guarantees use the labels with margins (sendepsic.labels) with their defaults (significant peaks, broadening
+from the measured peak width): planted phases get their labels, the diffuse component and the control get none
+they should not, a look-alike within the scale bound (each structure at its own q factor within 5%, so a few
+percent between data and CIF decides nothing) leaves the label undecided and one outside it does not, a CIF whose
+cell is planted 3% larger than the data's is reported with its q factor, a component whose peaks are orders of
+one reflection is flagged, and the instrument's ring width is read correctly from a planted Au scan.
 """
 import warnings
 import contextlib
@@ -47,8 +50,12 @@ FRACTIONS = {"x": _scans("A", 0.50, {"B": 0.25, "A+B": 0.10, "vacuum": 0.05}),
              "y": _scans("B", 0.50, {"A": 0.20, "B+A": 0.10, "vacuum": 0.05}),
              "c": _scans("A", 0.60, {"vacuum": 0.05})}
 FRACTIONS["x2"] = FRACTIONS["x"]   # a repeat of x: the same planted fractions, fresh layouts and noise
-# candidate structures that look like A: a cell twice as large (its rings include all of A's) and a cell 2% larger
-LOOKALIKES = {"A_big": 8.0, "A_2pct": 4.08}
+# candidate structures that look like A: a cell twice as large (its rings include all of A's), a cell 2% larger
+# (inside the labels' 5% scale bound) and a cell 10% larger (outside it)
+LOOKALIKES = {"A_big": 8.0, "A_2pct": 4.08, "A_10pct": 4.4}
+LATTICE_OFFSET = 0.03          # A_offset: A's CIF with its cell 3% larger, so the data's q is 1.03 x the CIF's
+OFFSETS = {"A_offset": PHASES["A"] * (1 + LATTICE_OFFSET)}
+FAMILY = (0.2, 0.4, 0.6)       # orders 1, 2, 3 of B's (100) ring: one reflection family
 PLANTED_RING_WIDTH = 2 * np.sqrt(2 * np.log(2)) * 0.006   # full width of the planted rings (synthetic.phase_profile)
 AU_RING_WIDTH = 0.02           # the planted Au scan's ring width (1/Å)
 # what a phase's fraction means under each rule: the area where it is present, or where it dominates
@@ -77,8 +84,8 @@ def _quiet(fn, *args, **kwargs):
 def write_planted_data(root, scale_y=1.0):
     """Samples x (A 50% ± 5 by scan, B 25%, A+B overlap 10%, vacuum 5%), y (B 50% ± 5, A 20%, B+A overlap 10%,
     vacuum 5%; intensity times scale_y), the control c (A 60% ± 5, vacuum 5%, no B) and x2 (x's fractions with
-    fresh layouts and noise), three 32 x 32 scans each, and the CIFs of A, B and the look-alikes of A. Returns
-    the planted label maps."""
+    fresh layouts and noise), three 32 x 32 scans each, and the CIFs of A, B, the look-alikes of A and A_offset.
+    Returns the planted label maps."""
     q = np.arange(LENGTH) * STEP
     maps = {}
     for k, sub in enumerate(("x", "y", "c", "x2")):
@@ -86,7 +93,7 @@ def write_planted_data(root, scale_y=1.0):
         maps[sub] = synthetic.write_sample(root, sub, DATETIMES[sub], FRACTIONS[sub], PHASES, q, scale=scale,
                                            seed=10 + k, mixtures=MIXTURES)
     os.makedirs(os.path.join(root, "cif"), exist_ok=True)
-    for name, a in list(PHASES.items()) + list(LOOKALIKES.items()):
+    for name, a in list(PHASES.items()) + list(LOOKALIKES.items()) + list(OFFSETS.items()):
         synthetic.write_cubic_cif(os.path.join(root, "cif", name + ".cif"), a)
     return maps
 
@@ -193,6 +200,27 @@ def _margin_labels(run, cif_dir, sample_index, candidates=("A", "B")):
     _quiet(pa.best_match_frequency)
     table = _quiet(pa.label_with_margins, ring_width=PLANTED_RING_WIDTH)
     return {comps[k]: r for k, (_, r) in enumerate(table.iterrows())}
+
+
+def _family_labels(out_dir, cif_dir):
+    """Labels with margins of three planted profiles, matched against A and B: B's (100) ring with its second
+    and third orders only (FAMILY), the whole A pattern and the whole B pattern, each with counting-like noise.
+    Returns the label table."""
+    from .phase import phase_analysis
+    q = np.arange(LENGTH) * STEP
+    rng = np.random.default_rng(5)
+    family = sum(np.exp(-0.5 * ((q - g) / 0.006) ** 2) / (1.0 + 0.5 * k) for k, g in enumerate(FAMILY))
+    profiles = [family, synthetic.phase_profile(q, PHASES["A"]), synthetic.phase_profile(q, PHASES["B"])]
+    profiles = np.array([p + synthetic.diffuse_profile(q) + 0.01 * rng.normal(size=q.size) for p in profiles])
+    profiles = np.clip(profiles, 0, None)
+    pa = _quiet(phase_analysis, output_dir=os.path.join(out_dir, "runs_family"))
+    cifs = [os.path.join(cif_dir, n + ".cif") for n in PHASES]
+    _quiet(pa.phase_matching_initialization, str_path=cifs, target_structures=list(PHASES), profile=profiles,
+           num_comp=len(profiles), num_sub=1, crop_q=[0.15, Q_RANGE[1]], profile_step=STEP)
+    _quiet(pa.MMAD_matching, profile_step_list=None, profile_step_sig_figs=[3], profile_prominence=1e-6, max_num_peaks=3,
+           xrd_step_list=[0.0005], xrd_broadening_list=[0.006], xrd_prominence_list=[0.005], num_good_match=2)
+    _quiet(pa.best_match_frequency)
+    return _quiet(pa.label_with_margins, ring_width=PLANTED_RING_WIDTH)
 
 
 def _scan_labels(run, maps):
@@ -439,22 +467,52 @@ def run_guarantees(out_dir):
         "decision 3 (how a phase label is decided)", "samples x and y; candidates A and B; ring width %.4f 1/Å declared "
         "(the planted rings' full width)" % PLANTED_RING_WIDTH)
 
-    # a look-alike blocks a label only when the label's own reflections are not seen
+    # a look-alike within the scale bound leaves the label undecided; one outside it does not
     wrong, parts = [], []
-    for extra, want in (("A_big", "undecided between A and A_big"), ("A_2pct", "A")):
+    for extra, want in (("A_big", "undecided between A and A_big"), ("A_2pct", "undecided between A and A_2pct"),
+                        ("A_10pct", "A")):
         for si, sub in enumerate(r1.subfolders):
             for lv, r in sorted(_margin_labels(r1, cif_dir, si, candidates=("A", "B", extra)).items()):
-                if phases1[lv] != "A":
-                    continue
-                parts.append("with %s, %s LV%d: %s" % (extra, sub, lv + 1, r["label"]))
-                if r["label"] != want:
+                parts.append("with %s, %s LV%d (%s): %s" % (extra, sub, lv + 1, phases1[lv], r["label"]))
+                if phases1[lv] == "A" and r["label"] != want:
                     wrong.append("%s with %s" % (sub, extra))
-    add("A look-alike blocks a label only when the label's own reflections are not seen", "percentile", True,
+    add("A look-alike within the scale bound leaves the label undecided", "percentile", True,
         _status(not wrong), ("as expected" if not wrong else "wrong: " + ", ".join(wrong)) + "; " + "; ".join(parts),
         "decision 3 (how a phase label is decided)",
-        "A_big (a cell twice A's; its rings include all of A's, so A has no reflection of its own) should leave the A "
-        "components undecided; A_2pct (a cell 2% larger, whose rings part from A's above 0.5 1/Å, where the A profile "
-        "shows rings) should not")
+        "each structure is scaled by its own q factor within 5% before the look-alike check. A_big (a cell twice "
+        "A's; its rings include all of A's) and A_2pct (a cell 2% larger, A's rings at a factor 1.02) should leave "
+        "the A components undecided; A_10pct (a cell 10% larger, outside the bound) should not. Only the A "
+        "components are scored; the B components (2 significant peaks) are listed as they come")
+
+    # a CIF whose cell is 3% larger than the data's is reported with its q factor
+    wrong, parts, factors = [], [], []
+    for si, sub in enumerate(r1.subfolders):
+        for lv, r in sorted(_margin_labels(r1, cif_dir, si, candidates=("A_offset", "B")).items()):
+            qf = r["q_factor"] if isinstance(r["q_factor"], str) and r["q_factor"] else "-"
+            parts.append("%s LV%d (%s): %s, q factor %s" % (sub, lv + 1, phases1[lv], r["label"], qf))
+            if phases1[lv] != "A":
+                continue
+            found = [float(v.split()[1]) for v in qf.split("; ") if v.startswith("A_offset ")]
+            factors += found
+            if not found or abs(found[0] - (1 + LATTICE_OFFSET)) > 0.003:
+                wrong.append("%s LV%d" % (sub, lv + 1))
+    add("A planted lattice offset is reported", "percentile", True, _status(not wrong),
+        "A_offset's q factor on the A components: %s (planted %.3f)" % (
+            ", ".join("%.3f" % f for f in factors) or "not reported", 1 + LATTICE_OFFSET) +
+        ("" if not wrong else "; wrong: " + ", ".join(wrong)) + "; " + "; ".join(parts),
+        "decision 3 (how a phase label is decided)",
+        "candidates A_offset (A's CIF with the cell 3% larger) and B; the factor is reported, not used to choose, "
+        "so the label itself is listed as it comes")
+
+    # a component whose peaks are orders of one reflection is flagged
+    fam = _family_labels(out_dir, cif_dir)
+    names = ["B (100) orders 1-3", "whole A", "whole B"]
+    flags = list(fam["reflection_family"].fillna(""))
+    holds = flags[0].startswith("orders 1, 2, 3 of 0.2") and not flags[1] and not flags[2]
+    add("One reflection family is flagged", "-", None, _status(holds),
+        "; ".join("%s: %s (%s)" % (n, f or "not flagged", lab) for n, f, lab in zip(names, flags, fam["label"])),
+        "-", "planted profiles matched against A and B: B's (100) ring at %s 1/Å with its second and third orders "
+        "only, and the whole A and B patterns, each on the diffuse hump with noise" % ", ".join("%g" % g for g in FAMILY))
 
     # the instrument's ring width is read from a planted Au scan
     au_json = synthetic.write_au_scan(os.path.join(out_dir, "data_au"), "20260101_000000", 0.008, AU_RING_WIDTH)

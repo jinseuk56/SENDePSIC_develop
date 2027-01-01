@@ -88,11 +88,13 @@ def check_scorecard(tmp):
                            nmf_input)] == "holds", (rule, nmf_input)
             assert ("Adding a sample to the fit leaves the others' fractions", rule, nmf_input) in status
     # labels with margins: the control gets no label for the absent phase, planted phases get their labels, a
-    # look-alike blocks a label only when the label's own reflections are not seen; the Au ring width is read
+    # look-alike within the scale bound leaves the label undecided, a planted lattice offset is reported, one
+    # reflection family is flagged; the Au ring width is read
     assert status[("A control without a phase gets no label for it", "percentile", "rescaled 0-1")] == "holds"
     assert status[("Planted phases get their labels", "percentile", "rescaled 0-1")] == "holds"
-    assert status[("A look-alike blocks a label only when the label's own reflections are not seen", "percentile",
-                   "rescaled 0-1")] == "holds"
+    assert status[("A look-alike within the scale bound leaves the label undecided", "percentile", "rescaled 0-1")] == "holds"
+    assert status[("A planted lattice offset is reported", "percentile", "rescaled 0-1")] == "holds"
+    assert status[("One reflection family is flagged", "-", "-")] == "holds"
     assert status[("The instrument's ring width is read from the Au scan", "-", "-")] == "holds"
     assert set(status.values()) <= {"holds", "known failure", "skipped"}, status
     for name in ("guarantee_scorecard.csv", "guarantee_scorecard.md", "share_threshold_scan.csv"):
